@@ -21,6 +21,7 @@ tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 futures = { workspace = true }
+http-body-util = "0.1"
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 prometheus-client = { workspace = true }

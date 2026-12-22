@@ -7,6 +7,8 @@ pub enum Provider {
     Anthropic,
     Gemini,
     Ollama,
+    /// An `omp auth-gateway`, spoken to over omp's pi-native transport.
+    OmpGateway,
 }
 
 impl Provider {
@@ -29,6 +31,8 @@ impl Provider {
                 .as_deref()
                 .unwrap_or("https://generativelanguage.googleapis.com"),
             Provider::Ollama => &config.ollama_base_url,
+            // The route is mounted only when the URL is set, so the fallback is unreachable.
+            Provider::OmpGateway => config.omp_gateway_base_url.as_deref().unwrap_or_default(),
         }
     }
 }
@@ -62,6 +66,13 @@ pub fn apply_auth(
             }
         }
         Provider::Ollama => builder,
+        Provider::OmpGateway => {
+            if let Some(key) = &config.omp_gateway_api_key {
+                builder.header("Authorization", format!("Bearer {}", key))
+            } else {
+                builder
+            }
+        }
     }
 }
 

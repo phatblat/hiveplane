@@ -1075,3 +1075,188 @@ async fn test_switching_tasks_resets_recovery_state() {
         .expect("active task context");
     assert_eq!(active_context.assignment.task_name, "task-b");
 }
+
+// ---------------------------------------------------------------------------
+// omp auth-gateway route (pi-native transport)
+// ---------------------------------------------------------------------------
+
+/// Captured from `omp auth-gateway` 19.8.6; its `done` event reports
+/// input 81, cacheRead 30, cacheWrite 0, output 7.
+const PI_STREAM: &str = include_str!("fixtures/pi-native-stream.sse");
+const PI_REQUEST: &str = r#"{"modelId":"mock/mock-model","context":{"systemPrompt":["test"],"messages":[{"role":"user","content":"hi","timestamp":0}],"tools":[]},"options":{},"stream":true}"#;
+
+fn omp_config(gateway: &MockServer) -> Config {
+    Config {
+        omp_gateway_base_url: Some(gateway.uri()),
+        omp_gateway_api_key: Some("gateway-client-token".to_string()),
+        ..Config::default()
+    }
+}
+
+async fn metrics_text(base: &str) -> String {
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    reqwest::get(format!("{base}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_omp_route_is_absent_without_a_gateway_url() {
+    let (base, _handle) = spawn_proxy(Config::default()).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .body(PI_REQUEST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn test_omp_route_swaps_the_bearer_and_meters_the_stream() {
+    let gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/pi/stream"))
+        .and(header("authorization", "Bearer gateway-client-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(PI_STREAM, "text/event-stream"))
+        .mount(&gateway)
+        .await;
+    let (base, _handle) = spawn_proxy(omp_config(&gateway)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("Authorization", "Bearer placeholder-from-the-agent")
+        .header("Content-Type", "application/json")
+        .body(PI_REQUEST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), PI_STREAM);
+
+    let metrics = metrics_text(&base).await;
+    assert!(
+        metrics.contains(
+            r#"hiveplane_proxy_tokens_total{provider="OmpGateway",model="mock/mock-model"} 118"#
+        ),
+        "81 input + 30 cached + 7 output must be metered under the request's modelId, got: {metrics}"
+    );
+    assert!(
+        !metrics.contains("hiveplane_proxy_usage_unreadable_total{"),
+        "a readable stream must not be reported as unmetered, got: {metrics}"
+    );
+}
+
+#[tokio::test]
+async fn test_omp_route_reports_a_stream_whose_usage_it_cannot_read() {
+    let gateway = MockServer::start().await;
+    let changed_format = "data: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"tokenUsage\":{\"in\":81,\"out\":7}}}\n\ndata: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/pi/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(changed_format, "text/event-stream"))
+        .mount(&gateway)
+        .await;
+    let (base, _handle) = spawn_proxy(omp_config(&gateway)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .body(PI_REQUEST)
+        .send()
+        .await
+        .unwrap();
+    let _ = resp.text().await.unwrap();
+
+    let metrics = metrics_text(&base).await;
+    assert!(
+        metrics.contains(
+            r#"hiveplane_proxy_usage_unreadable_total{provider="OmpGateway",model="mock/mock-model"} 1"#
+        ),
+        "an unreadable pi-native stream must be counted, got: {metrics}"
+    );
+}
+
+#[tokio::test]
+async fn test_omp_route_refuses_a_websocket_upgrade_without_calling_the_gateway() {
+    let gateway = MockServer::start().await;
+    let (base, _handle) = spawn_proxy(omp_config(&gateway)).await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/omp/v1/tunnel"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Protocol", "omp-tunnel.v1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert!(gateway.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_omp_model_listing_passes_a_model_allowlist() {
+    let gateway = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pi/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(r#"{"models":[]}"#, "application/json"),
+        )
+        .mount(&gateway)
+        .await;
+    let enforcement = CachedEnforcementState {
+        allowed_models: vec!["anthropic/claude-sonnet-5".to_string()],
+        ..allow_all_enforcement()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(omp_config(&gateway), enforcement).await;
+    let client = reqwest::Client::new();
+
+    let listing = client
+        .get(format!("{base}/omp/v1/pi/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listing.status(), 200);
+
+    let turn = client
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .body(PI_REQUEST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.status(),
+        429,
+        "a turn naming a model outside the allowlist must still be refused"
+    );
+}
+
+#[tokio::test]
+async fn test_oversized_request_is_refused_with_413_before_the_body_is_read() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let gateway = MockServer::start().await;
+    let (base, _handle) = spawn_proxy(omp_config(&gateway)).await;
+    let address = base.trim_start_matches("http://");
+
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST /omp/v1/pi/stream HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: 200000000\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+
+    assert!(
+        response.starts_with("HTTP/1.1 413"),
+        "expected 413, got: {response}"
+    );
+    assert!(response.contains("128 MiB"));
+    assert!(gateway.received_requests().await.unwrap().is_empty());
+}

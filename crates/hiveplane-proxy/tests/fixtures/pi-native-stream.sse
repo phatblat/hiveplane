@@ -1,0 +1,16 @@
+: keepalive
+
+data: {"type":"start","partial":{"role":"assistant","content":[{"type":"text","text":"hello from mock"}],"api":"openai-completions","provider":"mock","model":"mock-model","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock"}}
+
+data: {"type":"text_start","contentIndex":0,"partial":{"role":"assistant","content":[{"type":"text","text":"hello from mock"}],"api":"openai-completions","provider":"mock","model":"mock-model","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock"}}
+
+data: {"type":"text_delta","contentIndex":0,"delta":"hello ","partial":{"role":"assistant","content":[{"type":"text","text":"hello from mock"}],"api":"openai-completions","provider":"mock","model":"mock-model","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock"}}
+
+data: {"type":"text_delta","contentIndex":0,"delta":"from mock","partial":{"role":"assistant","content":[{"type":"text","text":"hello from mock"}],"api":"openai-completions","provider":"mock","model":"mock-model","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock"}}
+
+data: {"type":"text_end","contentIndex":0,"content":"hello from mock","partial":{"role":"assistant","content":[{"type":"text","text":"hello from mock"}],"api":"openai-completions","provider":"mock","model":"mock-model","usage":{"input":81,"output":7,"cacheRead":30,"cacheWrite":0,"totalTokens":118,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock","duration":1.3543750000000045,"ttft":1.1463749999999777}}
+
+data: {"type":"done","reason":"stop","message":{"role":"assistant","content":[{"type":"text","text":"hello from mock"}],"api":"openai-completions","provider":"mock","model":"mock-model","usage":{"input":81,"output":7,"cacheRead":30,"cacheWrite":0,"totalTokens":118,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock","duration":1.3543750000000045,"ttft":1.1463749999999777}}
+
+data: [DONE]
+

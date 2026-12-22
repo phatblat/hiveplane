@@ -113,6 +113,8 @@ pub enum Provider {
     Anthropic,
     Google,
     Ollama,
+    /// An `omp auth-gateway`, reached over omp's pi-native transport.
+    Omp,
     Custom(String),
 }
 
@@ -123,6 +125,7 @@ impl fmt::Display for Provider {
             Provider::Anthropic => write!(f, "anthropic"),
             Provider::Google => write!(f, "google"),
             Provider::Ollama => write!(f, "ollama"),
+            Provider::Omp => write!(f, "omp"),
             Provider::Custom(v) => write!(f, "{v}"),
         }
     }
@@ -145,7 +148,8 @@ impl Provider {
             ]),
             Provider::Google => Some(&["gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"]),
             Provider::Ollama => Some(&["llama3", "llama3.2"]),
-            Provider::Custom(_) => None,
+            // The gateway's client token decides which models are reachable.
+            Provider::Omp | Provider::Custom(_) => None,
         }
     }
 }
@@ -164,6 +168,7 @@ impl<'de> Deserialize<'de> for Provider {
             "anthropic" => Provider::Anthropic,
             "google" => Provider::Google,
             "ollama" => Provider::Ollama,
+            "omp" => Provider::Omp,
             other => Provider::Custom(other.to_string()),
         })
     }
@@ -181,7 +186,7 @@ impl schemars::JsonSchema for Provider {
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
             "type": "string",
-            "enum": ["openai", "anthropic", "google", "ollama"]
+            "enum": ["openai", "anthropic", "google", "ollama", "omp"]
         })
     }
 }
@@ -205,7 +210,7 @@ pub struct ModelConfig {
 
     /// Upstream base URL the proxy forwards to instead of the provider's public API
     /// (an OpenAI-compatible server or a gateway). Used for openai, anthropic and
-    /// google; ignored for ollama.
+    /// google; ignored for ollama; required for omp, where it is the gateway URL.
     #[serde(default)]
     pub base_url: Option<String>,
 }

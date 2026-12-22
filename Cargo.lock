@@ -1347,6 +1347,7 @@ dependencies = [
  "hiveplane-core",
  "hiveplane-grpc",
  "http",
+ "http-body-util",
  "k8s-openapi",
  "kube",
  "prometheus-client",

@@ -333,6 +333,7 @@ fn provider_env_prefix(provider: &Provider) -> Option<&'static str> {
         Provider::OpenAI => Some("OPENAI"),
         Provider::Anthropic => Some("ANTHROPIC"),
         Provider::Google => Some("GEMINI"),
+        Provider::Omp => Some("OMP_GATEWAY"),
         Provider::Ollama | Provider::Custom(_) => None,
     }
 }

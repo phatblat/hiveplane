@@ -60,6 +60,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         router = router.route("/gemini/{*path}", any(forward_gemini));
     }
 
+    if state.config.omp_gateway_base_url.is_some() {
+        router = router.route("/omp/{*path}", any(forward_omp));
+    }
+
     router
         .route("/ollama/{*path}", any(forward_ollama))
         .with_state(state)
@@ -118,6 +122,28 @@ async fn forward_ollama(
 ) -> Result<Response<Body>, ProxyError> {
     let query = req.uri().query().map(|q| q.to_string());
     forward_request(&state, &Provider::Ollama, &path, query.as_deref(), req).await
+}
+
+/// Forward omp's pi-native transport to an `omp auth-gateway`.
+///
+/// omp first tries the gateway's delta tunnel, a WebSocket this proxy cannot carry. A
+/// refused upgrade makes omp send the same turn as a plain POST, which is metered.
+async fn forward_omp(
+    State(state): State<Arc<AppState>>,
+    Path(path): Path<String>,
+    req: Request<Body>,
+) -> Result<Response<Body>, ProxyError> {
+    if req.headers().contains_key(axum::http::header::UPGRADE) {
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"error":"the proxy does not carry WebSocket upgrades"}"#,
+            ))
+            .unwrap_or_default());
+    }
+    let query = req.uri().query().map(|q| q.to_string());
+    forward_request(&state, &Provider::OmpGateway, &path, query.as_deref(), req).await
 }
 
 #[cfg(test)]

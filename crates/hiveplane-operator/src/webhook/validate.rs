@@ -15,6 +15,21 @@ pub fn validate_agent(spec: &AgentSpec) -> Vec<String> {
         errors.push("spec.template.model.name: must not be empty".to_string());
     }
 
+    if let Some(model) = &spec.template.model
+        && model.provider == hiveplane_core::types::agent::Provider::Omp
+        && model
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        errors.push(
+            "spec.template.model.baseUrl: required for provider `omp` (the auth-gateway URL)"
+                .to_string(),
+        );
+    }
+
     if let Some(history) = &spec.history_config
         && history.recovery_mode.is_some()
         && history.backend.is_none()
@@ -142,6 +157,39 @@ mod tests {
         });
         let errors = validate_agent(&spec);
         assert!(errors.iter().any(|e| e.contains("model.name")));
+    }
+
+    #[test]
+    fn omp_provider_without_base_url_fails() {
+        let mut spec = minimal_agent_spec("img:v1");
+        spec.template.model = Some(ModelConfig {
+            profile_ref: None,
+            provider: Provider::Omp,
+            name: "anthropic/claude-sonnet-5".to_string(),
+            secret_ref: Some("omp-gateway-token".to_string()),
+            base_url: None,
+        });
+        let errors = validate_agent(&spec);
+        assert!(errors.iter().any(|e| e.contains("model.baseUrl")));
+    }
+
+    #[test]
+    fn omp_provider_accepts_any_allowed_model() {
+        let mut spec = minimal_agent_spec("img:v1");
+        spec.template.model = Some(ModelConfig {
+            profile_ref: None,
+            provider: Provider::Omp,
+            name: "anthropic/claude-sonnet-5".to_string(),
+            secret_ref: Some("omp-gateway-token".to_string()),
+            base_url: Some("http://host.docker.internal:4000".to_string()),
+        });
+        spec.budget = Some(BudgetConfig {
+            max_tokens_per_hour: None,
+            max_cost_per_day: None,
+            action: None,
+            allowed_models: Some(vec!["anthropic/claude-sonnet-5".to_string()]),
+        });
+        assert!(validate_agent(&spec).is_empty());
     }
 
     #[test]

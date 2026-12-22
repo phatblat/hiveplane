@@ -42,6 +42,9 @@ pub struct ProxyMetrics {
     pub budget_breach_blocked_total: Family<ProxyRequestLabels, Counter>,
     /// Total safety detections (PII, injection, egress) keyed by kind + enforcement mode.
     pub safety_detections_total: Family<SafetyDetectionLabels, Counter>,
+    /// Successful omp gateway responses whose token usage could not be read. Non-zero
+    /// means omp's pi-native format changed and those requests went unmetered.
+    pub usage_unreadable_total: Family<ProxyRequestLabels, Counter>,
 }
 
 impl ProxyMetrics {
@@ -97,6 +100,13 @@ impl ProxyMetrics {
             safety_detections_total.clone(),
         );
 
+        let usage_unreadable_total = Family::<ProxyRequestLabels, Counter>::default();
+        registry.register(
+            "hiveplane_proxy_usage_unreadable",
+            "Successful omp gateway responses whose token usage could not be read",
+            usage_unreadable_total.clone(),
+        );
+
         Self {
             registry,
             tokens_total,
@@ -106,6 +116,7 @@ impl ProxyMetrics {
             budget_breach_alerted_total,
             budget_breach_blocked_total,
             safety_detections_total,
+            usage_unreadable_total,
         }
     }
 }

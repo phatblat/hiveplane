@@ -543,6 +543,35 @@ fn build_deployment_passes_model_base_url_to_proxy() {
 }
 
 #[test]
+fn build_deployment_passes_omp_gateway_token_and_url_to_proxy() {
+    let mut agent = make_agent("omp");
+    agent.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::Omp,
+        name: "anthropic/claude-sonnet-5".to_string(),
+        secret_ref: Some("omp-gateway-token".to_string()),
+        base_url: Some("http://host.docker.internal:4000".to_string()),
+    });
+
+    let env = proxy_env_of(&agent);
+    let key = env
+        .iter()
+        .find(|var| var.name == "OMP_GATEWAY_API_KEY")
+        .expect("proxy needs OMP_GATEWAY_API_KEY");
+    let selector = key
+        .value_from
+        .as_ref()
+        .and_then(|source| source.secret_key_ref.as_ref())
+        .expect("token must come from the secretRef Secret");
+    assert_eq!(selector.name, "omp-gateway-token");
+    assert_eq!(selector.key, "api-key");
+    assert!(env.iter().any(|var| {
+        var.name == "OMP_GATEWAY_BASE_URL"
+            && var.value.as_deref() == Some("http://host.docker.internal:4000")
+    }));
+}
+
+#[test]
 fn build_deployment_maps_google_to_gemini_env() {
     let mut agent = make_agent("gemini");
     agent.spec.template.model = Some(ModelConfig {

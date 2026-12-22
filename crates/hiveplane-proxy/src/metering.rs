@@ -4,8 +4,9 @@ mod extract;
 mod pricing;
 
 pub use extract::{
-    extract_anthropic_usage, extract_gemini_usage, extract_ollama_usage, extract_openai_usage,
-    extract_usage_from_sse_chunks, extract_usage_non_streaming, inject_openai_stream_options,
+    SseUsageTap, extract_anthropic_usage, extract_gemini_usage, extract_ollama_usage,
+    extract_openai_usage, extract_pi_usage, extract_usage_from_sse_chunks,
+    extract_usage_non_streaming, inject_openai_stream_options,
 };
 pub use pricing::{ModelPrice, PriceTable};
 
@@ -181,6 +182,61 @@ mod tests {
         let table = PriceTable::default_table();
         let cost = table.cost_usd("llama3", 100_000, 50_000);
         assert_eq!(cost, 0.0);
+    }
+
+    // === omp pi-native ===
+
+    /// Captured from `omp auth-gateway` 19.8.6 (`tests/fixtures/pi-native-stream.sse`).
+    const PI_STREAM: &[u8] = include_bytes!("../tests/fixtures/pi-native-stream.sse");
+
+    #[test]
+    fn test_extract_pi_usage_counts_cached_tokens_as_input() {
+        let body = br#"{"message":{"role":"assistant","content":[],"usage":{"input":81,"output":7,"cacheRead":30,"cacheWrite":5,"totalTokens":123}}}"#;
+        assert_eq!(extract_pi_usage(body), Some((116, 7)));
+    }
+
+    #[test]
+    fn test_extract_pi_sse_reads_the_done_event_of_a_captured_stream() {
+        assert_eq!(
+            extract_usage_from_sse_chunks(&Provider::OmpGateway, PI_STREAM),
+            Some((111, 7))
+        );
+    }
+
+    #[test]
+    fn test_sse_usage_tap_reads_pi_stream_split_at_every_byte() {
+        let mut tap = SseUsageTap::new(&Provider::OmpGateway);
+        for byte in PI_STREAM {
+            tap.push(std::slice::from_ref(byte));
+        }
+        assert_eq!(tap.finish(), Some((111, 7)));
+    }
+
+    #[test]
+    fn test_sse_usage_tap_reads_usage_from_a_pi_error_event() {
+        let mut tap = SseUsageTap::new(&Provider::OmpGateway);
+        tap.push(
+            b"data: {\"type\":\"start\",\"partial\":{\"usage\":{\"input\":0,\"output\":0}}}\n\n",
+        );
+        tap.push(b"data: {\"type\":\"error\",\"reason\":\"aborted\",\"error\":{\"usage\":{\"input\":40,\"output\":3}}}\n\ndata: [DONE]\n\n");
+        assert_eq!(tap.finish(), Some((40, 3)));
+    }
+
+    #[test]
+    fn test_sse_usage_tap_ignores_usage_in_pi_partial_events() {
+        let mut tap = SseUsageTap::new(&Provider::OmpGateway);
+        tap.push(b"data: {\"type\":\"text_end\",\"partial\":{\"usage\":{\"input\":81,\"output\":7}}}\n\n");
+        assert_eq!(tap.finish(), None);
+    }
+
+    #[test]
+    fn test_sse_usage_tap_matches_buffered_extraction_for_openai() {
+        let chunks = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":137}}\n\ndata: [DONE]\n";
+        let mut tap = SseUsageTap::new(&Provider::OpenAI);
+        for part in chunks.chunks(7) {
+            tap.push(part);
+        }
+        assert_eq!(tap.finish(), Some((42, 137)));
     }
 
     // === extract_usage_non_streaming ===

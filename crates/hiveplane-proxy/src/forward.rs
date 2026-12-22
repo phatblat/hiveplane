@@ -29,6 +29,11 @@ const HEADERS_TO_STRIP: &[&str] = &[
     "content-length",
 ];
 
+/// Largest request body the proxy accepts. It matches the narrowest hop upstream: an
+/// `omp auth-gateway` refuses bodies over 128 MiB, and Anthropic's Messages API refuses
+/// them over 128 MB. The body is buffered whole, so this also bounds memory per request.
+const MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+
 /// Forward an incoming request to the upstream provider and return the response.
 ///
 /// - Strips sensitive and hop-by-hop headers from the incoming request.
@@ -66,9 +71,22 @@ pub async fn forward_request(
         "proxying request"
     );
 
-    // Read the incoming request body (10 MB limit)
+    // Read the incoming request body, refusing an oversized one before buffering it.
     let safe_headers = sanitize_headers(req.headers());
-    let body_bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024).await?;
+    if let Some(length) = declared_content_length(req.headers())
+        && length > MAX_REQUEST_BODY_BYTES as u64
+    {
+        return Err(body_too_large(Some(length)));
+    }
+    let body_bytes = axum::body::to_bytes(req.into_body(), MAX_REQUEST_BODY_BYTES)
+        .await
+        .map_err(|err| {
+            if is_length_limit_error(&err) {
+                body_too_large(None)
+            } else {
+                ProxyError::BodyRead(err)
+            }
+        })?;
     let task_context = state.task_runtime.ensure_current_task().await;
     let task_recovery = task_context
         .as_ref()
@@ -97,7 +115,12 @@ pub async fn forward_request(
     let model_name = parse_model_name(&body_bytes)?;
 
     // Pre-flight enforcement gate — checks CachedEnforcementState from ctrl.
-    let enforcement = state.enforcement.borrow().clone();
+    let mut enforcement = state.enforcement.borrow().clone();
+    if *provider == Provider::OmpGateway && body_bytes.is_empty() {
+        // omp lists the gateway's models with a bodyless GET before its first turn. It names
+        // no model, so the allowlist has nothing to check; the budget gate still applies.
+        enforcement.allowed_models.clear();
+    }
     if let Some(resp) = crate::enforcement::check_and_respond(&enforcement, &model_name) {
         return Ok(resp);
     }
@@ -215,6 +238,8 @@ pub async fn forward_request(
             // Send metering event to hiveplane-ctrl.
             let event = build_metering_event(&model_name, usage);
             let _ = state.metering_event_tx.try_send(event);
+        } else if usage_must_be_readable(provider, &method, status.is_success()) {
+            report_unreadable_usage(&state.proxy_metrics, &labels);
         }
         state
             .proxy_metrics
@@ -260,6 +285,7 @@ pub async fn forward_request(
         metering_event_tx: state.metering_event_tx.clone(),
         provider: provider.clone(),
         model: model_name.clone(),
+        usage_must_be_readable: usage_must_be_readable(provider, &method, status.is_success()),
     };
 
     tokio::spawn(flush_at_stream_end(rx, ctx));
@@ -353,25 +379,165 @@ fn resolve_upstream_method(method: &axum::http::Method) -> Result<reqwest::Metho
         .map_err(|_| ProxyError::Internal(format!("unsupported HTTP method: {method}")))
 }
 
+fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(axum::http::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn body_too_large(declared: Option<u64>) -> ProxyError {
+    let limit_mib = MAX_REQUEST_BODY_BYTES / (1024 * 1024);
+    ProxyError::PayloadTooLarge(match declared {
+        Some(length) => {
+            format!("request body is {length} bytes; the proxy limit is {limit_mib} MiB")
+        }
+        None => format!("request body exceeds the proxy limit of {limit_mib} MiB"),
+    })
+}
+
+/// Whether reading the body stopped because it passed `MAX_REQUEST_BODY_BYTES`.
+fn is_length_limit_error(err: &axum::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(current) = source {
+        if current.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// A successful omp gateway turn always reports usage. When none can be read, omp's
+/// pi-native format has changed and the request went unmetered.
+fn usage_must_be_readable(
+    provider: &Provider,
+    method: &axum::http::Method,
+    upstream_success: bool,
+) -> bool {
+    *provider == Provider::OmpGateway && method == axum::http::Method::POST && upstream_success
+}
+
+fn report_unreadable_usage(
+    proxy_metrics: &crate::metrics_server::ProxyMetrics,
+    labels: &ProxyRequestLabels,
+) {
+    tracing::warn!(
+        provider = %labels.provider,
+        model = %labels.model,
+        "omp gateway response carried no readable token usage; request not metered"
+    );
+    proxy_metrics
+        .usage_unreadable_total
+        .get_or_create(labels)
+        .inc();
+}
+
+/// The top-level request fields that identify the model, read without building the rest
+/// of the body: a 1M-token context is tens of megabytes of `messages`.
+#[derive(serde::Deserialize)]
+struct RequestModelFields {
+    /// OpenAI, Anthropic and Ollama requests.
+    #[serde(default, deserialize_with = "string_or_none")]
+    model: Option<String>,
+    /// omp's pi-native requests.
+    #[serde(rename = "modelId", default, deserialize_with = "string_or_none")]
+    model_id: Option<String>,
+    #[serde(default)]
+    messages: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    prompt: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    input: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    contents: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    context: Option<serde::de::IgnoredAny>,
+}
+
+/// Read a string, and skip any other JSON value as `None` instead of failing the parse.
+fn string_or_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrNone;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrNone {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrNone)
+}
+
 fn parse_model_name(body_bytes: &[u8]) -> Result<String, ProxyError> {
-    let request_json: serde_json::Value = match serde_json::from_slice(body_bytes) {
-        Ok(value) => value,
+    let request: RequestModelFields = match serde_json::from_slice(body_bytes) {
+        Ok(fields) => fields,
         Err(_) => return Ok("unknown".to_string()),
     };
 
-    if let Some(model) = request_json
-        .get("model")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
+    if let Some(model) = [&request.model, &request.model_id]
+        .into_iter()
+        .flatten()
+        .map(|model| model.trim())
+        .find(|model| !model.is_empty())
     {
         return Ok(model.to_string());
     }
 
-    let looks_like_generation_payload = request_json.get("messages").is_some()
-        || request_json.get("prompt").is_some()
-        || request_json.get("input").is_some()
-        || request_json.get("contents").is_some();
+    let looks_like_generation_payload = request.messages.is_some()
+        || request.prompt.is_some()
+        || request.input.is_some()
+        || request.contents.is_some()
+        || request.context.is_some();
 
     if looks_like_generation_payload {
         return Err(ProxyError::InvalidRequest(
@@ -406,24 +572,21 @@ fn usd_to_microdollars(cost_usd: f64) -> i64 {
     (cost_usd.max(0.0) * 1_000_000.0).round() as i64
 }
 
-fn append_captured_chunk(buf: &mut Vec<u8>, chunk: &Bytes) {
-    buf.extend_from_slice(chunk);
-}
-
 /// Captured state passed to the stream-completion task.
 struct StreamCompletionCtx {
     proxy_metrics: Arc<crate::metrics_server::ProxyMetrics>,
     metering_event_tx: tokio::sync::mpsc::Sender<MeteringEvent>,
     provider: Provider,
     model: String,
+    usage_must_be_readable: bool,
 }
 
 /// Drain the captured SSE chunks, extract usage, update metrics, send metering event.
 /// Runs on the spawned task that outlives the streaming response.
 async fn flush_at_stream_end(mut rx: tokio::sync::mpsc::Receiver<Bytes>, ctx: StreamCompletionCtx) {
-    let mut full_buf = Vec::new();
+    let mut tap = metering::SseUsageTap::new(&ctx.provider);
     while let Some(chunk) = rx.recv().await {
-        append_captured_chunk(&mut full_buf, &chunk);
+        tap.push(&chunk);
     }
     let labels = ProxyRequestLabels {
         provider: format!("{:?}", ctx.provider),
@@ -431,16 +594,13 @@ async fn flush_at_stream_end(mut rx: tokio::sync::mpsc::Receiver<Bytes>, ctx: St
     };
 
     let price_table = metering::PriceTable::default_table();
-    let usage =
-        metering::extract_usage_from_sse_chunks(&ctx.provider, &full_buf).map(|(input, output)| {
-            UsageRecord {
-                provider: ctx.provider.clone(),
-                model: ctx.model.clone(),
-                input_tokens: input,
-                output_tokens: output,
-                cost_usd: price_table.cost_usd(&ctx.model, input, output),
-            }
-        });
+    let usage = tap.finish().map(|(input, output)| UsageRecord {
+        provider: ctx.provider.clone(),
+        model: ctx.model.clone(),
+        input_tokens: input,
+        output_tokens: output,
+        cost_usd: price_table.cost_usd(&ctx.model, input, output),
+    });
 
     if let Some(ref usage) = usage {
         tracing::info!(
@@ -463,6 +623,8 @@ async fn flush_at_stream_end(mut rx: tokio::sync::mpsc::Receiver<Bytes>, ctx: St
         // Send metering event to hiveplane-ctrl.
         let event = build_metering_event(&ctx.model, usage);
         let _ = ctx.metering_event_tx.try_send(event);
+    } else if ctx.usage_must_be_readable {
+        report_unreadable_usage(&ctx.proxy_metrics, &labels);
     }
     ctx.proxy_metrics
         .requests_total
@@ -591,18 +753,53 @@ mod tests {
     }
 
     #[test]
-    fn test_append_captured_chunk_concatenates_stream_bytes() {
-        let chunks = vec![
-            Bytes::from_static(b"data: first\n\n"),
-            Bytes::from_static(b"data: second\n\n"),
-        ];
+    fn test_parse_model_name_reads_pi_native_model_id() {
+        let body = br#"{"modelId":"anthropic/claude-sonnet-5","context":{"messages":[]},"options":{},"stream":true}"#;
+        assert_eq!(
+            parse_model_name(body).expect("modelId should parse"),
+            "anthropic/claude-sonnet-5"
+        );
+    }
 
-        let mut flattened = Vec::new();
-        for chunk in &chunks {
-            append_captured_chunk(&mut flattened, chunk);
+    #[test]
+    fn test_parse_model_name_skips_non_string_model_for_model_id() {
+        let body = br#"{"model":{"id":"ignored"},"modelId":"openai-codex/gpt-5","context":{"messages":[]}}"#;
+        assert_eq!(
+            parse_model_name(body).expect("modelId should win over a non-string model"),
+            "openai-codex/gpt-5"
+        );
+    }
+
+    #[test]
+    fn test_parse_model_name_rejects_pi_native_payload_without_model() {
+        let error = parse_model_name(br#"{"context":{"messages":[]},"stream":true}"#)
+            .expect_err("a pi-native turn without a model must fail");
+        assert!(matches!(error, ProxyError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn test_parse_model_name_finds_model_after_a_large_messages_array() {
+        let mut body = String::from(r#"{"messages":["#);
+        for index in 0..20_000 {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(r#"{"role":"user","content":[{"type":"text","text":"padding"}]}"#);
         }
+        body.push_str(r#"],"model":"claude-sonnet-5"}"#);
+        assert_eq!(
+            parse_model_name(body.as_bytes()).expect("model after messages should parse"),
+            "claude-sonnet-5"
+        );
+    }
 
-        assert_eq!(flattened, b"data: first\n\ndata: second\n\n");
+    #[test]
+    fn test_body_too_large_reports_the_limit() {
+        let ProxyError::PayloadTooLarge(message) = body_too_large(Some(200_000_000)) else {
+            panic!("expected PayloadTooLarge");
+        };
+        assert!(message.contains("200000000 bytes"));
+        assert!(message.contains("128 MiB"));
     }
 
     #[test]

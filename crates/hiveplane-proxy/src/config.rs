@@ -35,6 +35,11 @@ pub struct Config {
     pub anthropic_base_url: Option<String>,
     /// Optional override for the Gemini upstream base URL (used in tests).
     pub gemini_base_url: Option<String>,
+    /// Client token for an `omp auth-gateway` (OMP_GATEWAY_API_KEY env var).
+    pub omp_gateway_api_key: Option<String>,
+    /// Base URL of an `omp auth-gateway` (OMP_GATEWAY_BASE_URL env var). The `/omp`
+    /// route exists only when this is set.
+    pub omp_gateway_base_url: Option<String>,
     /// Agent name this proxy sidecar belongs to (from HIVEPLANE_AGENT_NAME env var).
     pub agent_name: Option<String>,
     /// Kubernetes namespace for the agent (from HIVEPLANE_NAMESPACE env var).
@@ -95,6 +100,8 @@ impl Config {
             openai_base_url: lookup("OPENAI_BASE_URL"),
             anthropic_base_url: lookup("ANTHROPIC_BASE_URL"),
             gemini_base_url: lookup("GEMINI_BASE_URL"),
+            omp_gateway_api_key: lookup("OMP_GATEWAY_API_KEY"),
+            omp_gateway_base_url: lookup("OMP_GATEWAY_BASE_URL"),
             agent_name: lookup("HIVEPLANE_AGENT_NAME"),
             namespace: lookup("HIVEPLANE_NAMESPACE"),
             hostname: lookup("HOSTNAME"),
@@ -121,6 +128,8 @@ impl Default for Config {
             openai_base_url: None,
             anthropic_base_url: None,
             gemini_base_url: None,
+            omp_gateway_api_key: None,
+            omp_gateway_base_url: None,
             agent_name: None,
             namespace: None,
             hostname: None,

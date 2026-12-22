@@ -27,6 +27,7 @@ struct NdjsonDoneSpec {
 enum NonStreamingExtractor {
     JsonPaths(UsagePaths),
     NdjsonDone(NdjsonDoneSpec),
+    PiMessage,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +35,45 @@ enum SseExtractor {
     LastDataJson(UsagePaths),
     AnthropicEvents(AnthropicSseSpec),
     NdjsonDone(NdjsonDoneSpec),
+    PiTerminalEvent,
+}
+
+/// One event of omp's pi-native stream, or its non-streaming `{"message": …}` body.
+/// Only the fields metering needs are named; serde skips the rest without building them,
+/// which matters because every streamed event repeats the whole message so far.
+#[derive(serde::Deserialize)]
+struct PiEvent {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    /// Final message of a `done` event, and of a non-streaming response.
+    #[serde(default)]
+    message: Option<PiMessage>,
+    /// Partial message of an `error` event: the tokens spent before the failure.
+    #[serde(default)]
+    error: Option<PiMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct PiMessage {
+    #[serde(default)]
+    usage: Option<PiUsage>,
+}
+
+#[derive(serde::Deserialize)]
+struct PiUsage {
+    input: u64,
+    output: u64,
+    #[serde(rename = "cacheRead", default)]
+    cache_read: u64,
+    #[serde(rename = "cacheWrite", default)]
+    cache_write: u64,
+}
+
+impl PiUsage {
+    /// omp reports cached prompt tokens apart from `input`; a token budget counts both.
+    fn tokens(&self) -> (u64, u64) {
+        (self.input + self.cache_read + self.cache_write, self.output)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +122,10 @@ const OLLAMA_CONFIG: ProviderUsageConfig = ProviderUsageConfig {
     non_streaming: NonStreamingExtractor::NdjsonDone(OLLAMA_NDJSON_SPEC),
     sse: SseExtractor::NdjsonDone(OLLAMA_NDJSON_SPEC),
 };
+const OMP_GATEWAY_CONFIG: ProviderUsageConfig = ProviderUsageConfig {
+    non_streaming: NonStreamingExtractor::PiMessage,
+    sse: SseExtractor::PiTerminalEvent,
+};
 
 /// Extract (input_tokens, output_tokens) from an OpenAI non-streaming response body.
 pub fn extract_openai_usage(body: &[u8]) -> Option<(u64, u64)> {
@@ -103,6 +147,80 @@ pub fn extract_ollama_usage(body: &[u8]) -> Option<(u64, u64)> {
     extract_ndjson_done_usage(body, OLLAMA_NDJSON_SPEC)
 }
 
+/// Extract (input_tokens, output_tokens) from a non-streaming pi-native response body.
+pub fn extract_pi_usage(body: &[u8]) -> Option<(u64, u64)> {
+    let response: PiEvent = serde_json::from_slice(body).ok()?;
+    Some(response.message?.usage?.tokens())
+}
+
+/// Usage carried by one line of a pi-native stream, when it is a terminal event.
+fn pi_terminal_usage_from_line(line: &[u8]) -> Option<(u64, u64)> {
+    let json = sse_data_json(std::str::from_utf8(line).ok()?)?;
+    let event: PiEvent = serde_json::from_str(json).ok()?;
+    let message = match event.kind.as_deref()? {
+        "done" => event.message?,
+        "error" => event.error?,
+        _ => return None,
+    };
+    Some(message.usage?.tokens())
+}
+
+/// Collects token usage from a streamed response as its chunks pass through.
+///
+/// A pi-native stream repeats the whole message in every event, so it grows with the
+/// square of the output length: 90 KB of text arrived as 92 MB of events in testing.
+/// That stream is scanned one line at a time and never held; the other providers'
+/// streams are linear and are buffered whole, as before.
+pub struct SseUsageTap {
+    provider: Provider,
+    buffer: Vec<u8>,
+    pi_usage: Option<(u64, u64)>,
+}
+
+impl SseUsageTap {
+    pub fn new(provider: &Provider) -> Self {
+        Self {
+            provider: provider.clone(),
+            buffer: Vec::new(),
+            pi_usage: None,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        if !matches!(
+            provider_usage_config(&self.provider).sse,
+            SseExtractor::PiTerminalEvent
+        ) {
+            self.buffer.extend_from_slice(chunk);
+            return;
+        }
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            self.buffer.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.take_pi_line();
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Option<(u64, u64)> {
+        if matches!(
+            provider_usage_config(&self.provider).sse,
+            SseExtractor::PiTerminalEvent
+        ) {
+            self.take_pi_line();
+            return self.pi_usage;
+        }
+        extract_usage_from_sse_chunks(&self.provider, &self.buffer)
+    }
+
+    fn take_pi_line(&mut self) {
+        if let Some(usage) = pi_terminal_usage_from_line(&self.buffer) {
+            self.pi_usage = Some(usage);
+        }
+        self.buffer.clear();
+    }
+}
+
 /// Unified non-streaming extraction: dispatches to the provider strategy
 /// and wraps the result in a `UsageRecord` with cost from the price table.
 pub fn extract_usage_non_streaming(
@@ -115,6 +233,7 @@ pub fn extract_usage_non_streaming(
     let (input_tokens, output_tokens) = match config.non_streaming {
         NonStreamingExtractor::JsonPaths(paths) => extract_json_usage(body, paths)?,
         NonStreamingExtractor::NdjsonDone(spec) => extract_ndjson_done_usage(body, spec)?,
+        NonStreamingExtractor::PiMessage => extract_pi_usage(body)?,
     };
 
     Some(UsageRecord {
@@ -132,6 +251,10 @@ pub fn extract_usage_from_sse_chunks(provider: &Provider, chunks: &[u8]) -> Opti
         SseExtractor::LastDataJson(paths) => extract_last_sse_data_json_usage(chunks, paths),
         SseExtractor::AnthropicEvents(spec) => extract_anthropic_sse_usage(chunks, spec),
         SseExtractor::NdjsonDone(spec) => extract_ndjson_done_usage(chunks, spec),
+        SseExtractor::PiTerminalEvent => chunks
+            .split(|byte| *byte == b'\n')
+            .filter_map(pi_terminal_usage_from_line)
+            .next_back(),
     }
 }
 
@@ -157,6 +280,7 @@ fn provider_usage_config(provider: &Provider) -> &'static ProviderUsageConfig {
         Provider::Anthropic => &ANTHROPIC_CONFIG,
         Provider::Gemini => &GEMINI_CONFIG,
         Provider::Ollama => &OLLAMA_CONFIG,
+        Provider::OmpGateway => &OMP_GATEWAY_CONFIG,
     }
 }
 

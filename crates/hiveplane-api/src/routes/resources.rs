@@ -286,6 +286,7 @@ async fn resolve_agent_catalog_refs(
             "anthropic" => hiveplane_core::types::agent::Provider::Anthropic,
             "google" => hiveplane_core::types::agent::Provider::Google,
             "ollama" => hiveplane_core::types::agent::Provider::Ollama,
+            "omp" => hiveplane_core::types::agent::Provider::Omp,
             other => hiveplane_core::types::agent::Provider::Custom(other.to_string()),
         };
         model.name = profile.model_name;

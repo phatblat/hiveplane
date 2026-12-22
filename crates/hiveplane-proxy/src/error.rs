@@ -14,6 +14,9 @@ pub enum ProxyError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    #[error("request body too large: {0}")]
+    PayloadTooLarge(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 
@@ -35,6 +38,7 @@ impl IntoResponse for ProxyError {
             ),
             ProxyError::BodyRead(e) => (StatusCode::BAD_REQUEST, e.to_string()),
             ProxyError::InvalidRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+            ProxyError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
             ProxyError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
             ProxyError::BudgetExceeded(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
             ProxyError::ModelNotAllowed(msg) => (StatusCode::FORBIDDEN, msg.clone()),
