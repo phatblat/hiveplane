@@ -1,0 +1,43 @@
+# Design
+
+## What this is
+
+Upstream Hiveplane plus the changes below. [README.md](README.md) describes upstream's architecture; this document describes only where the fork differs from upstream `87bc000`.
+
+## How it works
+
+### Provider credentials reach the proxy
+
+An Agent's `spec.template.model.secretRef` names a Secret whose `api-key` value the operator sets in the proxy sidecar's environment as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OMP_GATEWAY_API_KEY`, according to `provider`. Upstream mounted the Secret as files the proxy never read, so no cloud route was registered.
+
+`spec.template.model.baseUrl` is new. It reaches the proxy as `<PROVIDER>_BASE_URL` and replaces the provider's public API as the upstream.
+
+### The `omp` provider
+
+`provider: omp` sends an agent's model traffic to an [`omp auth-gateway`](https://github.com/can1357/oh-my-pi), which holds the real provider logins. `baseUrl` is the gateway's URL and is required; `secretRef` holds a gateway client token.
+
+```text
+omp in the agent container        proxy sidecar                  omp auth-gateway
+transport: pi-native        -->   /omp/*                   -->   /v1/pi/stream
+placeholder key                   swaps in the client token      real provider login
+```
+
+The proxy treats this route differently from the others in five ways:
+
+- **Model name.** A pi-native request names its model in `modelId`, not `model`. The proxy reads either with a typed parse that skips the rest of the body, so a large context is not built in memory to read one field.
+- **Metering.** Usage comes from the terminal event's `message.usage`. omp reports cached prompt tokens apart from `input`; the proxy counts `input + cacheRead + cacheWrite` as input tokens.
+- **Stream handling.** Every pi-native event repeats the whole message so far, so a response grows with the square of its length (90 KB of text measured 92 MB on the wire). The proxy scans that stream one line at a time and never buffers it.
+- **Unreadable usage.** A successful gateway response whose usage cannot be read is logged and counted in `hiveplane_proxy_usage_unreadable_total`. A non-zero value means omp's format changed and requests went unmetered.
+- **Delta tunnel.** omp first tries the gateway's WebSocket tunnel. The proxy cannot carry it and answers 404; omp then sends the same turn as a plain POST.
+
+The request body limit is 128 MiB for every route (upstream: 10 MiB), and an oversized body is answered with 413.
+
+### Checking omp's format
+
+`just omp-format-check` runs [scripts/omp-format-check.py](scripts/omp-format-check.py): a real omp client, through a real `hiveplane-proxy`, to a real `omp auth-gateway` whose only credential is a dummy key pointed at a mock upstream. It fails when the proxy meters a different number of tokens than the upstream reported. `crates/hiveplane-proxy/tests/fixtures/pi-native-stream.sse` is a stream captured from omp 19.8.6, used by the unit tests.
+
+### Known gaps inherited from upstream
+
+- Nothing writes task history, so `historyConfig` and `recoveryMode` have no effect. See [the backlog item](docs/backlog/write-task-history-to-object-storage.md).
+- `safety.redactionMode` and `safety.injectionMode` are accepted and carried to the proxy, which has no detection code.
+- A NetworkPolicy from `sandboxLevel: basic` allows DNS and `allowedEndpoints` only. It has no rule for in-cluster destinations such as `hiveplane-ctrl`.
