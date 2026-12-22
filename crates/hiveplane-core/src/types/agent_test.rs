@@ -10,6 +10,7 @@ fn template() -> AgentTemplateSpec {
             provider: Provider::OpenAI,
             name: "gpt-4o-mini".to_string(),
             secret_ref: Some("openai-creds".to_string()),
+            base_url: None,
         }),
         resources: Some(AgentResources {
             limits: Some(

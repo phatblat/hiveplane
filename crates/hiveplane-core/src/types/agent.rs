@@ -202,6 +202,12 @@ pub struct ModelConfig {
     /// Reference to a Kubernetes Secret containing API credentials.
     #[serde(default)]
     pub secret_ref: Option<String>,
+
+    /// Upstream base URL the proxy forwards to instead of the provider's public API
+    /// (an OpenAI-compatible server or a gateway). Used for openai, anthropic and
+    /// google; ignored for ollama.
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema, PartialEq)]

@@ -138,6 +138,7 @@ mod tests {
             provider: Provider::OpenAI,
             name: "".to_string(),
             secret_ref: None,
+            base_url: None,
         });
         let errors = validate_agent(&spec);
         assert!(errors.iter().any(|e| e.contains("model.name")));
@@ -205,6 +206,7 @@ mod tests {
             provider: Provider::OpenAI,
             name: "gpt-4o".to_string(),
             secret_ref: None,
+            base_url: None,
         });
         spec.budget = Some(BudgetConfig {
             max_tokens_per_hour: None,

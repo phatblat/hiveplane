@@ -55,6 +55,7 @@ fn build_deployment_uses_agent_template() {
         provider: Provider::OpenAI,
         name: "gpt-4o-mini".to_string(),
         secret_ref: None,
+        base_url: None,
     });
 
     let dep = build_deployment(&agent, "default", 3, "http://hiveplane-operator:9091", None)
@@ -137,6 +138,7 @@ fn build_deployment_mounts_model_secret_into_proxy() {
         provider: Provider::Anthropic,
         name: "claude".to_string(),
         secret_ref: Some("provider-secret".to_string()),
+        base_url: None,
     });
 
     let dep = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
@@ -398,6 +400,7 @@ fn agent_with_allowed_models(models: Vec<String>) -> Agent {
         provider: Provider::OpenAI,
         name: "gpt-4o".to_string(),
         secret_ref: None,
+        base_url: None,
     });
     agent.spec.budget = Some(BudgetConfig {
         max_tokens_per_hour: None,
@@ -449,6 +452,7 @@ fn allowed_models_custom_provider_skips_catalog_check() {
         provider: Provider::Custom("bespoke".into()),
         name: "any-bespoke-model".into(),
         secret_ref: None,
+        base_url: None,
     });
     build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
         .expect("custom provider should skip strict known-name check");
@@ -482,4 +486,94 @@ fn ctrl_payload_maps_budget_spec() {
         Some(["gpt-4o".to_string()].as_slice())
     );
     assert_eq!(payload.fail_mode.as_deref(), Some("open"));
+}
+fn proxy_env_of(agent: &Agent) -> Vec<EnvVar> {
+    let dep = build_deployment(agent, "default", 1, "http://hiveplane-ctrl:8080", None)
+        .expect("deployment should build");
+    pod_spec(&dep).containers[1]
+        .env
+        .clone()
+        .expect("proxy env must be present")
+}
+
+#[test]
+fn build_deployment_injects_provider_key_into_proxy_env() {
+    let mut agent = make_agent("keyed");
+    agent.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::Anthropic,
+        name: "claude".to_string(),
+        secret_ref: Some("anthropic-credentials".to_string()),
+        base_url: None,
+    });
+
+    let env = proxy_env_of(&agent);
+    let key = env
+        .iter()
+        .find(|var| var.name == "ANTHROPIC_API_KEY")
+        .expect("proxy needs ANTHROPIC_API_KEY");
+    let selector = key
+        .value_from
+        .as_ref()
+        .and_then(|source| source.secret_key_ref.as_ref())
+        .expect("key must come from the secretRef Secret");
+    assert_eq!(selector.name, "anthropic-credentials");
+    assert_eq!(selector.key, "api-key");
+    assert_eq!(selector.optional, Some(false));
+    assert!(env.iter().all(|var| var.name != "ANTHROPIC_BASE_URL"));
+}
+
+#[test]
+fn build_deployment_passes_model_base_url_to_proxy() {
+    let mut agent = make_agent("gateway");
+    agent.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::OpenAI,
+        name: "local-model".to_string(),
+        secret_ref: None,
+        base_url: Some("http://host.docker.internal:8002".to_string()),
+    });
+
+    let env = proxy_env_of(&agent);
+    assert!(env.iter().any(|var| {
+        var.name == "OPENAI_BASE_URL"
+            && var.value.as_deref() == Some("http://host.docker.internal:8002")
+    }));
+    assert!(env.iter().all(|var| var.name != "OPENAI_API_KEY"));
+}
+
+#[test]
+fn build_deployment_maps_google_to_gemini_env() {
+    let mut agent = make_agent("gemini");
+    agent.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::Google,
+        name: "gemini".to_string(),
+        secret_ref: Some("google-credentials".to_string()),
+        base_url: None,
+    });
+
+    assert!(
+        proxy_env_of(&agent)
+            .iter()
+            .any(|var| var.name == "GEMINI_API_KEY")
+    );
+}
+
+#[test]
+fn build_deployment_sets_no_key_env_for_ollama() {
+    let mut agent = make_agent("local");
+    agent.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::Ollama,
+        name: "llama3".to_string(),
+        secret_ref: Some("unused".to_string()),
+        base_url: None,
+    });
+
+    assert!(
+        proxy_env_of(&agent)
+            .iter()
+            .all(|var| !var.name.ends_with("_API_KEY"))
+    );
 }

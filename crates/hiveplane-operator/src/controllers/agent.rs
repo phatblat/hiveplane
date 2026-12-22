@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use hiveplane_core::types::agent::{
-    Agent, AgentPhase, BudgetAction, BudgetStatusValue, ScalingConfig, ScalingMetricType,
+    Agent, AgentPhase, BudgetAction, BudgetStatusValue, Provider, ScalingConfig, ScalingMetricType,
     TokenUsageStatus,
 };
 use hiveplane_core::types::task::{AgentTask, TaskPhase};
@@ -324,6 +324,17 @@ async fn count_tasks_by_phase(
 
 fn deployment_name(agent_name: &str) -> String {
     format!("agent-{}", agent_name)
+}
+
+/// Environment prefix the proxy reads for a provider's key and base URL
+/// (`crates/hiveplane-proxy/src/config.rs`). Ollama takes neither.
+fn provider_env_prefix(provider: &Provider) -> Option<&'static str> {
+    match provider {
+        Provider::OpenAI => Some("OPENAI"),
+        Provider::Anthropic => Some("ANTHROPIC"),
+        Provider::Google => Some("GEMINI"),
+        Provider::Ollama | Provider::Custom(_) => None,
+    }
 }
 
 /// Build an EnvVar whose value comes from a Kubernetes Secret key reference.
@@ -741,6 +752,32 @@ fn build_proxy_env(
             }),
             ..Default::default()
         });
+    }
+
+    if let Some(model) = &agent.spec.template.model
+        && let Some(prefix) = provider_env_prefix(&model.provider)
+    {
+        if let Some(secret_name) = &model.secret_ref {
+            proxy_env.push(EnvVar {
+                name: format!("{prefix}_API_KEY"),
+                value_from: Some(EnvVarSource {
+                    secret_key_ref: Some(SecretKeySelector {
+                        name: secret_name.clone(),
+                        key: "api-key".to_string(),
+                        optional: Some(false),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        if let Some(base_url) = &model.base_url {
+            proxy_env.push(EnvVar {
+                name: format!("{prefix}_BASE_URL"),
+                value: Some(base_url.clone()),
+                ..Default::default()
+            });
+        }
     }
 
     if let Some(history_config) = &agent.spec.history_config {
