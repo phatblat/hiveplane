@@ -2,5 +2,6 @@
 
 What's next, in order. Each item's description is its own file under [docs/backlog/](docs/backlog/).
 
+- [Enforce model allowlists and budgets on agents](docs/backlog/enforce-model-allowlists-and-budgets-on-agents.md)
 - [Free the agent pod when a task times out](docs/backlog/free-the-agent-pod-when-a-task-times-out.md)
 - [Write task history to object storage](docs/backlog/write-task-history-to-object-storage.md)
