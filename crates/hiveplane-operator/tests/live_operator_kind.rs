@@ -5,11 +5,20 @@ use live_support::{LiveScenario, LiveSuite};
 use serde_json::Value;
 use std::time::Duration;
 
+/// Every scenario, in run order. `bootstrap` creates and watches one namespace for each.
+const SCENARIOS: &[&str] = &[
+    "agent-template-and-task",
+    "metering-token-usage",
+    "budget-pause-enforcement",
+    "budget-throttle-enforcement",
+    "budget-alert-no-block",
+];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker, kind, kubectl, helm, and HIVEPLANE_LIVE_TESTS=1"]
 async fn live_operator_kind_suite() -> Result<()> {
     let suite = LiveSuite::from_env()?;
-    suite.bootstrap().await?;
+    suite.bootstrap(SCENARIOS).await?;
 
     macro_rules! run_scenario {
         ($suite:expr, $name:literal, $scenario_fn:ident) => {{
@@ -65,6 +74,8 @@ spec:
   template:
     image: ghcr.io/hiveplane/echo-agent:latest
     runtime: python
+    securityContext:
+      sandboxLevel: none
   safety:
     allowedPaths:
       - /api/chat
@@ -139,6 +150,8 @@ spec:
   template:
     image: ghcr.io/hiveplane/echo-agent:latest
     runtime: python
+    securityContext:
+      sandboxLevel: none
   safety:
     allowedPaths:
       - /api/chat
@@ -236,6 +249,8 @@ spec:
   template:
     image: ghcr.io/hiveplane/echo-agent:latest
     runtime: python
+    securityContext:
+      sandboxLevel: none
   safety:
     allowedPaths:
       - /api/chat
@@ -372,6 +387,8 @@ spec:
   template:
     image: ghcr.io/hiveplane/echo-agent:latest
     runtime: python
+    securityContext:
+      sandboxLevel: none
   safety:
     allowedPaths:
       - /api/chat
@@ -505,6 +522,8 @@ spec:
   template:
     image: ghcr.io/hiveplane/echo-agent:latest
     runtime: python
+    securityContext:
+      sandboxLevel: none
   safety:
     allowedPaths:
       - /api/chat

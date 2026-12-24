@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
@@ -14,6 +15,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tar::Archive;
 use uuid::Uuid;
+
+/// The chart's `global.registry` default; the chart prepends it to every `image.repository`.
+const CHART_REGISTRY: &str = "ghcr.io/hiveplane";
 
 const OPERATOR_DOCKERFILE: &str = r#"FROM rust:1.90-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev && rm -rf /var/lib/apt/lists/*
@@ -100,6 +104,9 @@ pub struct LiveSuite {
     /// integration scenarios. Set HIVEPLANE_LIVE_CONTROL_PLANE=1 to enable.
     with_control_plane: bool,
     control_plane_credentials: OnceLock<ControlPlaneCredentials>,
+    /// Namespace of each declared scenario. The operator only reconciles namespaces on its
+    /// watch list, so they are chosen and watched before it is installed.
+    scenario_namespaces: OnceLock<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +138,7 @@ impl LiveSuite {
             cluster_name,
             operator_namespace: "hiveplane-system".to_string(),
             operator_release: "hiveplane-live".to_string(),
-            operator_image_repository: "ghcr.io/hiveplane/hiveplane-operator".to_string(),
+            operator_image_repository: "hiveplane-operator".to_string(),
             operator_image_tag,
             proxy_image: concat!(
                 "ghcr.io/hiveplane/hiveplane-proxy:",
@@ -144,11 +151,18 @@ impl LiveSuite {
             reuse_images: env_truthy("HIVEPLANE_LIVE_REUSE_IMAGES"),
             with_control_plane: env_truthy("HIVEPLANE_LIVE_CONTROL_PLANE"),
             control_plane_credentials: OnceLock::new(),
+            scenario_namespaces: OnceLock::new(),
         })
     }
 
-    pub async fn bootstrap(&self) -> Result<()> {
+    /// Create the live cluster and install the operator, watching one namespace per scenario.
+    pub async fn bootstrap(&self, scenarios: &[&str]) -> Result<()> {
         self.ensure_prerequisites()?;
+        let namespaces = scenarios
+            .iter()
+            .map(|name| ((*name).to_string(), self.scenario_namespace(name)))
+            .collect();
+        let _ = self.scenario_namespaces.set(namespaces);
 
         if self.cluster_exists()? && !self.reuse_cluster {
             eprintln!(
@@ -181,6 +195,9 @@ impl LiveSuite {
             self.build_and_load_images()?;
         }
         self.install_crds()?;
+        for namespace in self.watched_namespaces() {
+            self.apply_namespace(namespace)?;
+        }
         if self.with_control_plane {
             self.deploy_postgres().await?;
             self.deploy_api().await?;
@@ -194,7 +211,12 @@ impl LiveSuite {
     }
 
     pub fn begin_scenario(&self, name: &str) -> Result<LiveScenario<'_>> {
-        let namespace = self.scenario_namespace(name);
+        let namespace = self
+            .scenario_namespaces
+            .get()
+            .and_then(|namespaces| namespaces.get(name))
+            .cloned()
+            .with_context(|| format!("scenario '{name}' was not declared to bootstrap"))?;
         eprintln!("==> scenario '{}' using namespace '{}'", name, namespace);
         self.apply_namespace(&namespace)?;
 
@@ -385,6 +407,14 @@ impl LiveSuite {
             "--set-string".to_string(),
             "logLevel=debug".to_string(),
         ];
+
+        let watched = self.watched_namespaces().collect::<Vec<_>>().join(",");
+        if !watched.is_empty() {
+            helm_args.extend([
+                "--set".to_string(),
+                format!("watchNamespaces={{{watched}}}"),
+            ]);
+        }
 
         if let Some(creds) = self.control_plane_credentials.get() {
             helm_args.extend([
@@ -632,6 +662,13 @@ metadata:
         }
     }
 
+    fn watched_namespaces(&self) -> impl Iterator<Item = &str> {
+        self.scenario_namespaces
+            .get()
+            .into_iter()
+            .flat_map(|namespaces| namespaces.values().map(String::as_str))
+    }
+
     fn scenario_namespace(&self, prefix: &str) -> String {
         let suffix = Uuid::new_v4()
             .simple()
@@ -645,7 +682,7 @@ metadata:
 
     fn operator_image(&self) -> String {
         format!(
-            "{}:{}",
+            "{CHART_REGISTRY}/{}:{}",
             self.operator_image_repository, self.operator_image_tag
         )
     }
