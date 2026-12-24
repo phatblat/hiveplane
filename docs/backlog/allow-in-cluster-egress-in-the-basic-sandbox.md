@@ -10,3 +10,4 @@ This matters on a cluster that enforces NetworkPolicy. OrbStack 2.2.5 (Kubernete
 
 - An agent with `sandboxLevel: basic` reaches `hiveplane-ctrl` and nothing else in the cluster, besides DNS and its `allowedEndpoints`.
 - Ctrl's own ingress policy (`deploy/helm/hiveplane/templates/ctrl-networkpolicy.yaml`) admits the agent pod on TCP 9090 (gRPC), the port the sidecar needs, from the agent's namespace. With `ctrl.networkPolicy.enabled` it admits agents through a bare `podSelector`, which matches only ctrl's own namespace, so an agent in another namespace stays blocked until that policy gains a `namespaceSelector`. The alternative is to state that same-namespace is the supported topology.
+- A unit test on `build_egress_rules` covers the ctrl rule, and a live check on a cluster that enforces NetworkPolicy shows an agent with `sandboxLevel: basic` reaching ctrl but not another in-cluster Service.
