@@ -398,7 +398,7 @@ async fn reconcile_running(
             if let Some(pod_name) = &status.assigned_pod {
                 warn!(task = %name, pod = %pod_name, "task timed out; deleting its pod");
                 let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
-                delete_task_pod(&pods, pod_name).await?;
+                delete_task_pod(&pods, pod_name, name).await?;
             } else {
                 warn!(task = %name, "task timed out");
             }
@@ -499,7 +499,7 @@ async fn reconcile_running(
                 .unwrap_or("");
             if pod_phase == "Failed" || pod_phase == "Unknown" {
                 warn!(task = %name, pod_phase = %pod_phase, "assigned pod is no longer running");
-                delete_task_pod(&pods, &pod_name).await?;
+                delete_task_pod(&pods, &pod_name, name).await?;
                 return handle_failure(
                     task,
                     name,
@@ -1016,8 +1016,23 @@ fn pod_is_ready(pod: &Pod) -> bool {
     phase_running && ready_condition
 }
 
-/// Delete a task's pod so its Deployment replaces it. A pod already gone is not an error.
-async fn delete_task_pod(pods: &Api<Pod>, pod_name: &str) -> Result<()> {
+fn pod_is_assigned_to(pod: &Pod, task_name: &str) -> bool {
+    pod.metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("hiveplane.dev/assigned-task"))
+        .is_some_and(|assigned| assigned == task_name)
+}
+
+/// Delete a task's pod so its Deployment replaces it. A pod already gone, or since given to
+/// another task, is left alone.
+async fn delete_task_pod(pods: &Api<Pod>, pod_name: &str, task_name: &str) -> Result<()> {
+    match pods.get(pod_name).await {
+        Ok(pod) if pod_is_assigned_to(&pod, task_name) => {}
+        Ok(_) => return Ok(()),
+        Err(kube::Error::Api(resp)) if resp.code == 404 => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
     match pods.delete(pod_name, &DeleteParams::default()).await {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(()),
