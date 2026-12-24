@@ -12,11 +12,11 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let grpc_addr = std::env::var("HIVEPLANE_CTRL_GRPC_ADDR")
-            .unwrap_or_else(|_| "0.0.0.0:9090".into())
+            .unwrap_or_else(|_| format!("0.0.0.0:{}", hiveplane_core::ctrl::GRPC_PORT))
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid HIVEPLANE_CTRL_GRPC_ADDR: {e}"))?;
         let http_addr = std::env::var("HIVEPLANE_CTRL_HTTP_ADDR")
-            .unwrap_or_else(|_| "0.0.0.0:8080".into())
+            .unwrap_or_else(|_| format!("0.0.0.0:{}", hiveplane_core::ctrl::HTTP_PORT))
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid HIVEPLANE_CTRL_HTTP_ADDR: {e}"))?;
         let default_fail_mode =

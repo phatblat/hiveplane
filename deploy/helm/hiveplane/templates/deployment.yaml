@@ -46,6 +46,10 @@ spec:
               value: {{ .Values.webhook.caBundle.selfManaged | quote }}
             - name: HIVEPLANE_CTRL_ADDRESS
               value: "http://hiveplane-ctrl.{{ .Release.Namespace }}.svc.cluster.local:8080"
+            - name: HIVEPLANE_CTRL_GRPC_ADDRESS
+              value: "http://hiveplane-ctrl.{{ .Release.Namespace }}.svc.cluster.local:9090"
+            - name: HIVEPLANE_DEFAULT_FAIL_MODE
+              value: {{ .Values.ctrl.defaultFailMode | quote }}
             {{- if .Values.ctrl.sharedToken }}
             - name: HIVEPLANE_CTRL_SHARED_TOKEN
               valueFrom:

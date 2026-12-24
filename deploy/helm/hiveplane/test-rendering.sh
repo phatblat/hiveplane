@@ -58,4 +58,23 @@ helm template hp . --set watchNamespaces='{x,y}' --show-only templates/deploymen
   | grep -q 'value: "x,y"' \
   || fail "expected WATCH_NAMESPACES env value to be \"x,y\""
 
+echo "--- operator hands proxies the ctrl gRPC port, matching ctrl's Service and listener"
+GRPC_URL_PORT=$(helm template hp . --show-only templates/deployment.yaml \
+  | grep -A1 "name: HIVEPLANE_CTRL_GRPC_ADDRESS" | grep -oE ':[0-9]+"' | tr -d ':"')
+SERVICE_PORT=$(helm template hp . --show-only templates/ctrl-service.yaml \
+  | grep -B1 -A3 "name: grpc" | grep -E '^\s+port:' | grep -oE '[0-9]+')
+LISTEN_PORT=$(helm template hp . --show-only templates/ctrl-deployment.yaml \
+  | grep -A1 "name: HIVEPLANE_CTRL_GRPC_ADDR$" | grep -oE ':[0-9]+"' | tr -d ':"')
+[ -n "$GRPC_URL_PORT" ] || fail "could not read the port of HIVEPLANE_CTRL_GRPC_ADDRESS"
+[ "$GRPC_URL_PORT" = "$SERVICE_PORT" ] \
+  || fail "HIVEPLANE_CTRL_GRPC_ADDRESS port $GRPC_URL_PORT != ctrl Service grpc port $SERVICE_PORT"
+[ "$GRPC_URL_PORT" = "$LISTEN_PORT" ] \
+  || fail "HIVEPLANE_CTRL_GRPC_ADDRESS port $GRPC_URL_PORT != ctrl HIVEPLANE_CTRL_GRPC_ADDR port $LISTEN_PORT"
+
+echo "--- ctrl NetworkPolicy admits agents from every watched namespace"
+NP=$(helm template hp . --set watchNamespaces='{x,y}' --show-only templates/ctrl-networkpolicy.yaml)
+echo "$NP" | grep -q 'kubernetes.io/metadata.name' || fail "ctrl NetworkPolicy has no namespaceSelector"
+echo "$NP" | grep -q -- '- "x"' || fail "ctrl NetworkPolicy does not admit namespace x"
+echo "$NP" | grep -q -- '- "y"' || fail "ctrl NetworkPolicy does not admit namespace y"
+
 echo "all chart assertions passed"

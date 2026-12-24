@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use base64::Engine as _;
 use futures::future;
+use hiveplane_core::types::agent::FailMode;
 use k8s_openapi::api::admissionregistration::v1::ValidatingWebhookConfiguration;
 use kube::api::{Patch, PatchParams};
 use kube::{Api, Client};
@@ -140,8 +141,27 @@ async fn main() -> Result<()> {
     let operator_namespace =
         std::env::var("HIVEPLANE_OPERATOR_NAMESPACE").unwrap_or_else(|_| "hiveplane".to_string());
     let ctrl_base_url = std::env::var("HIVEPLANE_CTRL_ADDRESS").unwrap_or_else(|_| {
-        format!("http://hiveplane-ctrl.{operator_namespace}.svc.cluster.local:8080")
+        format!(
+            "http://hiveplane-ctrl.{operator_namespace}.svc.cluster.local:{}",
+            hiveplane_core::ctrl::HTTP_PORT
+        )
     });
+    let ctrl_grpc_url = std::env::var("HIVEPLANE_CTRL_GRPC_ADDRESS").unwrap_or_else(|_| {
+        format!(
+            "http://hiveplane-ctrl.{operator_namespace}.svc.cluster.local:{}",
+            hiveplane_core::ctrl::GRPC_PORT
+        )
+    });
+    let default_fail_mode = match std::env::var("HIVEPLANE_DEFAULT_FAIL_MODE") {
+        Ok(raw) => raw
+            .parse::<FailMode>()
+            .map_err(|err| anyhow::anyhow!("HIVEPLANE_DEFAULT_FAIL_MODE: {err}"))?,
+        Err(_) => FailMode::Open,
+    };
+    let proxy_settings = hiveplane_operator::context::ProxySettings {
+        ctrl_grpc_url,
+        default_fail_mode,
+    };
     let ctrl_shared_token = std::env::var("HIVEPLANE_CTRL_SHARED_TOKEN").ok();
     let ctrl_client = Arc::new(
         hiveplane_operator::ctrl_client::CtrlClient::with_shared_token(
@@ -155,6 +175,7 @@ async fn main() -> Result<()> {
         client.clone(),
         metrics.clone(),
         Arc::clone(&ctrl_client),
+        proxy_settings,
         watch_namespaces.clone(),
     );
     let task_ctrl = controllers::task::run(

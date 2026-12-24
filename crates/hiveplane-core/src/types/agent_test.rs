@@ -52,6 +52,7 @@ fn agent_spec_roundtrip_uses_template() {
             max_cost_per_day: Some(5.0),
             action: Some(BudgetAction::Pause),
             allowed_models: Some(vec!["gpt-4o-mini".to_string()]),
+            fail_mode: None,
         }),
         history_config: Some(HistoryConfig {
             ttl: "7d".to_string(),

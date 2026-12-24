@@ -1,3 +1,7 @@
+{{- $watched := .Values.watchNamespaces }}
+{{- if eq (len $watched) 0 }}
+{{-   $watched = list .Release.Namespace }}
+{{- end }}
 {{- if .Values.ctrl.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -24,6 +28,14 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: hiveplane-agent
+          namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  {{- range $ns := $watched }}
+                  - {{ $ns | quote }}
+                  {{- end }}
       ports:
         - protocol: TCP
           port: 9090

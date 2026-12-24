@@ -24,8 +24,10 @@ async fn main() -> anyhow::Result<()> {
     let proxy_metrics = Arc::new(ProxyMetrics::new());
     let task_runtime = Arc::new(TaskRuntime::from_config(config.clone())?);
 
-    let (enforcement_tx, enforcement_rx) =
-        tokio::sync::watch::channel(CachedEnforcementState::default());
+    let (enforcement_tx, enforcement_rx) = tokio::sync::watch::channel(CachedEnforcementState {
+        fail_mode: config.fail_mode.clone(),
+        ..Default::default()
+    });
     let (metering_event_tx, metering_event_rx) = tokio::sync::mpsc::channel(256);
 
     let app_state = Arc::new(AppState {
@@ -48,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
                 namespace.clone(),
                 task_id,
                 config.ctrl_shared_token.clone(),
-                config.ctrl_workload_token.clone(),
+                config.ctrl_workload_token_path.clone(),
                 metering_event_rx,
                 enforcement_tx,
             );

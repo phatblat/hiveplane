@@ -112,7 +112,7 @@ pub async fn forward_request(
     };
 
     // Extract model name from request body for logging/metering.
-    let model_name = parse_model_name(&body_bytes)?;
+    let model_name = parse_model_name(provider, path, &body_bytes)?;
 
     // Pre-flight enforcement gate — checks CachedEnforcementState from ctrl.
     let mut enforcement = state.enforcement.borrow().clone();
@@ -518,7 +518,18 @@ where
     deserializer.deserialize_any(StringOrNone)
 }
 
-fn parse_model_name(body_bytes: &[u8]) -> Result<String, ProxyError> {
+/// The model a request names: Gemini carries it in the URL path, the other routes in the body.
+fn parse_model_name(
+    provider: &Provider,
+    path: &str,
+    body_bytes: &[u8],
+) -> Result<String, ProxyError> {
+    if *provider == Provider::Gemini
+        && let Some(model) = gemini_model_from_path(path)
+    {
+        return Ok(model);
+    }
+
     let request: RequestModelFields = match serde_json::from_slice(body_bytes) {
         Ok(fields) => fields,
         Err(_) => return Ok("unknown".to_string()),
@@ -546,6 +557,13 @@ fn parse_model_name(body_bytes: &[u8]) -> Result<String, ProxyError> {
     }
 
     Ok("unknown".to_string())
+}
+
+/// The model in a Gemini URL path: `models/<model>[:<method>]`.
+fn gemini_model_from_path(path: &str) -> Option<String> {
+    let (_, rest) = path.rsplit_once("models/")?;
+    let model = rest.split([':', '/']).next()?;
+    (!model.is_empty()).then(|| model.to_string())
 }
 
 fn path_allowed(path: &str, allowed_paths: &[String]) -> bool {
@@ -723,15 +741,31 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_model_name_reads_gemini_model_from_path() {
+        let model = parse_model_name(
+            &Provider::Gemini,
+            "/v1beta/models/gemini-2.0-flash:generateContent",
+            br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+        )
+        .expect("gemini model should come from the path");
+        assert_eq!(model, "gemini-2.0-flash");
+    }
+
+    #[test]
     fn test_parse_model_name_accepts_non_empty_model() {
-        let model = parse_model_name(br#"{"model":"gpt-4o","messages":[]}"#)
-            .expect("model should parse from request body");
+        let model = parse_model_name(
+            &Provider::OpenAI,
+            "",
+            br#"{"model":"gpt-4o","messages":[]}"#,
+        )
+        .expect("model should parse from request body");
         assert_eq!(model, "gpt-4o");
     }
 
     #[test]
     fn test_parse_model_name_rejects_missing_model() {
-        let error = parse_model_name(br#"{"messages":[]}"#).expect_err("missing model must fail");
+        let error = parse_model_name(&Provider::OpenAI, "", br#"{"messages":[]}"#)
+            .expect_err("missing model must fail");
         match error {
             ProxyError::InvalidRequest(message) => {
                 assert!(message.contains("non-empty `model` field"));
@@ -742,13 +776,15 @@ mod tests {
 
     #[test]
     fn test_parse_model_name_allows_empty_json_without_payload_keys() {
-        let model = parse_model_name(br#"{}"#).expect("empty JSON should pass through");
+        let model = parse_model_name(&Provider::OpenAI, "", br#"{}"#)
+            .expect("empty JSON should pass through");
         assert_eq!(model, "unknown");
     }
 
     #[test]
     fn test_parse_model_name_allows_invalid_json_with_unknown_model() {
-        let model = parse_model_name(b"not-json").expect("invalid JSON should pass through");
+        let model = parse_model_name(&Provider::OpenAI, "", b"not-json")
+            .expect("invalid JSON should pass through");
         assert_eq!(model, "unknown");
     }
 
@@ -756,7 +792,7 @@ mod tests {
     fn test_parse_model_name_reads_pi_native_model_id() {
         let body = br#"{"modelId":"anthropic/claude-sonnet-5","context":{"messages":[]},"options":{},"stream":true}"#;
         assert_eq!(
-            parse_model_name(body).expect("modelId should parse"),
+            parse_model_name(&Provider::OpenAI, "", body).expect("modelId should parse"),
             "anthropic/claude-sonnet-5"
         );
     }
@@ -765,15 +801,20 @@ mod tests {
     fn test_parse_model_name_skips_non_string_model_for_model_id() {
         let body = br#"{"model":{"id":"ignored"},"modelId":"openai-codex/gpt-5","context":{"messages":[]}}"#;
         assert_eq!(
-            parse_model_name(body).expect("modelId should win over a non-string model"),
+            parse_model_name(&Provider::OpenAI, "", body)
+                .expect("modelId should win over a non-string model"),
             "openai-codex/gpt-5"
         );
     }
 
     #[test]
     fn test_parse_model_name_rejects_pi_native_payload_without_model() {
-        let error = parse_model_name(br#"{"context":{"messages":[]},"stream":true}"#)
-            .expect_err("a pi-native turn without a model must fail");
+        let error = parse_model_name(
+            &Provider::OpenAI,
+            "",
+            br#"{"context":{"messages":[]},"stream":true}"#,
+        )
+        .expect_err("a pi-native turn without a model must fail");
         assert!(matches!(error, ProxyError::InvalidRequest(_)));
     }
 
@@ -788,7 +829,8 @@ mod tests {
         }
         body.push_str(r#"],"model":"claude-sonnet-5"}"#);
         assert_eq!(
-            parse_model_name(body.as_bytes()).expect("model after messages should parse"),
+            parse_model_name(&Provider::OpenAI, "", body.as_bytes())
+                .expect("model after messages should parse"),
             "claude-sonnet-5"
         );
     }

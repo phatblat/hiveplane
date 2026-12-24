@@ -14,7 +14,7 @@ use kube::{Api, Client, Resource, ResourceExt};
 use std::collections::BTreeMap;
 use tracing::{error, info, warn};
 
-use crate::context::Context;
+use crate::context::{Context, ProxySettings};
 use crate::ctrl_client::CtrlClient;
 use crate::error::{Error, Result};
 use crate::history_summary::{TerminalHistorySummary, load_terminal_history_summary_for_namespace};
@@ -1144,6 +1144,7 @@ pub async fn run(
         client: client.clone(),
         metrics: metrics.clone(),
         ctrl_client: Arc::new(CtrlClient::new(String::new())),
+        proxy_settings: ProxySettings::default(),
     });
 
     info!(namespaces = ?watch_namespaces, "starting AgentTask controllers");

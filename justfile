@@ -13,8 +13,13 @@ alias bl := backlog
 # Run the tests of the crates this fork patches
 [group('test')]
 test:
-    cargo test -p hiveplane-core -p hiveplane-proxy
+    cargo test -p hiveplane-core -p hiveplane-proxy -p hiveplane-ctrl
     cargo test -p hiveplane-operator --lib
+
+# Check the chart renders the invariants the fork relies on
+[group('test')]
+chart-test:
+    bash deploy/helm/hiveplane/test-rendering.sh
 
 # Check that the proxy reads the pi-native format of an omp binary (default: the omp on PATH)
 [group('test')]

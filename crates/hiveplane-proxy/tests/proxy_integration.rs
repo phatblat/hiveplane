@@ -620,6 +620,111 @@ async fn model_in_allowlist_passes_through() {
     mock.verify().await;
 }
 
+/// Gemini names its model in the URL path, so the allowlist applies to that name.
+#[tokio::test]
+async fn gemini_model_outside_the_allowlist_is_refused() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let enforcement = CachedEnforcementState {
+        ctrl_connected: true,
+        allowed_models: vec!["gemini-1.5-pro".into()],
+        ..Default::default()
+    };
+    let config = Config {
+        gemini_base_url: Some(mock.uri()),
+        gemini_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{base}/gemini/v1beta/models/gemini-2.0-flash:generateContent"
+        ))
+        .header("content-type", "application/json")
+        .body(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 429);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("model not allowed: gemini-2.0-flash"),
+        "{body}"
+    );
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_model_in_the_allowlist_passes() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-2.0-flash:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let enforcement = CachedEnforcementState {
+        ctrl_connected: true,
+        allowed_models: vec!["gemini-2.0-flash".into()],
+        ..Default::default()
+    };
+    let config = Config {
+        gemini_base_url: Some(mock.uri()),
+        gemini_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{base}/gemini/v1beta/models/gemini-2.0-flash:generateContent"
+        ))
+        .header("content-type", "application/json")
+        .body(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    mock.verify().await;
+}
+
+/// A closed-mode proxy that never heard from ctrl refuses requests.
+#[tokio::test]
+async fn closed_mode_refuses_before_ctrl_connects() {
+    let enforcement = CachedEnforcementState {
+        fail_mode: "closed".into(),
+        ..Default::default()
+    };
+    let mock = MockServer::start().await;
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 429);
+    assert!(
+        mock.received_requests().await.unwrap().is_empty(),
+        "fail-closed refusal must not hit upstream"
+    );
+}
+
 // ===========================================================================
 // Metering and /metrics endpoint
 // ===========================================================================
