@@ -6,7 +6,7 @@ An Agent's `budget` governs nothing because the proxy sidecar never connects to 
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
