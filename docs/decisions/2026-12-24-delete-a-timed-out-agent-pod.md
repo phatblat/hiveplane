@@ -6,7 +6,7 @@ A task that exceeds `spec.timeout` leaves its pod marked busy for good: the time
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
