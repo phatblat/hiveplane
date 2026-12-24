@@ -216,3 +216,11 @@ fn terminating_pod_is_not_available() {
 fn unready_pod_is_not_available() {
     assert!(!pod_is_available_for_task(&pod(false, false, false)));
 }
+
+#[test]
+fn pod_is_assigned_to_matches_only_the_named_task() {
+    let assigned = pod(true, true, false);
+    assert!(pod_is_assigned_to(&assigned, "task-a"));
+    assert!(!pod_is_assigned_to(&assigned, "task-b"));
+    assert!(!pod_is_assigned_to(&pod(true, false, false), "task-a"));
+}
