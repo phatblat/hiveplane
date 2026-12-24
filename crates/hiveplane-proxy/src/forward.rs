@@ -524,10 +524,18 @@ fn parse_model_name(
     path: &str,
     body_bytes: &[u8],
 ) -> Result<String, ProxyError> {
-    if *provider == Provider::Gemini
-        && let Some(model) = gemini_model_from_path(path)
-    {
-        return Ok(model);
+    if *provider == Provider::Gemini {
+        // The upstream URL is this path, concatenated; characters that URL parsing reads as a
+        // fragment, query or dot segment would let it reach a different model than the one named.
+        if path.contains(['#', '?', '\\']) || path.split('/').any(|s| s == "." || s == "..") {
+            return Err(ProxyError::InvalidRequest(
+                "gemini request path must not contain #, ?, backslashes or dot segments"
+                    .to_string(),
+            ));
+        }
+        if let Some(model) = gemini_model_from_path(path) {
+            return Ok(model);
+        }
     }
 
     let request: RequestModelFields = match serde_json::from_slice(body_bytes) {
@@ -749,6 +757,21 @@ mod tests {
         )
         .expect("gemini model should come from the path");
         assert_eq!(model, "gemini-2.0-flash");
+    }
+
+    #[test]
+    fn test_parse_model_name_refuses_gemini_paths_that_hide_a_model() {
+        for path in [
+            "/v1beta/models/pro:generateContent#models/flash",
+            "/v1beta/models/pro:generateContent?models/flash",
+            "/v1beta/models/flash/../../models/pro:generateContent",
+            "/v1beta/models/./pro:generateContent",
+        ] {
+            assert!(
+                parse_model_name(&Provider::Gemini, path, b"{}").is_err(),
+                "{path} should be refused"
+            );
+        }
     }
 
     #[test]

@@ -76,5 +76,8 @@ NP=$(helm template hp . --set watchNamespaces='{x,y}' --show-only templates/ctrl
 echo "$NP" | grep -q 'kubernetes.io/metadata.name' || fail "ctrl NetworkPolicy has no namespaceSelector"
 echo "$NP" | grep -q -- '- "x"' || fail "ctrl NetworkPolicy does not admit namespace x"
 echo "$NP" | grep -q -- '- "y"' || fail "ctrl NetworkPolicy does not admit namespace y"
+POLICY_AGENT_PORT=$(echo "$NP" | grep -E '^\s+port:' | tail -1 | grep -oE '[0-9]+')
+[ "$POLICY_AGENT_PORT" = "$SERVICE_PORT" ] \
+  || fail "ctrl NetworkPolicy admits agents on port $POLICY_AGENT_PORT != ctrl Service grpc port $SERVICE_PORT"
 
 echo "all chart assertions passed"
