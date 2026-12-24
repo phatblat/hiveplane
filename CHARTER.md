@@ -17,7 +17,7 @@ This is a fork of [selmant/hiveplane](https://github.com/selmant/hiveplane), a K
 | --- | --- |
 | Charter | [CHARTER.md](CHARTER.md) |
 | Design | [DESIGN.md](DESIGN.md) |
-| Decisions | `docs/decisions/` (none yet) |
+| Decisions | [docs/decisions/](docs/decisions/) |
 | Roadmap | [ROADMAP.md](ROADMAP.md) |
 | Backlog | [docs/backlog/](docs/backlog/) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
@@ -26,4 +26,4 @@ Upstream's own documentation stays where upstream keeps it: [README.md](README.m
 
 ## Route
 
-The fork carries two patches on upstream `87bc000`. What comes next is in [ROADMAP.md](ROADMAP.md).
+The fork carries four patches on upstream `87bc000`. What comes next is in [ROADMAP.md](ROADMAP.md).

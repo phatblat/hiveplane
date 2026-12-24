@@ -36,6 +36,10 @@ The request body limit is 128 MiB for every route (upstream: 10 MiB), and an ove
 
 `just omp-format-check` runs [scripts/omp-format-check.py](scripts/omp-format-check.py): a real omp client, through a real `hiveplane-proxy`, to a real `omp auth-gateway` whose only credential is a dummy key pointed at a mock upstream. It fails when the proxy meters a different number of tokens than the upstream reported. `crates/hiveplane-proxy/tests/fixtures/pi-native-stream.sse` is a stream captured from omp 19.8.6, used by the unit tests.
 
+### A timed-out task frees its pod
+
+When a Running task exceeds `spec.timeout`, the operator deletes the pod the task was assigned to and then runs the usual failure path, so the task is retried or marked `Failed` and the Deployment replaces the pod. The agent gets no cancellation signal, and a late `hiveplane.dev/task-result` from the timed-out attempt carries no task name, so a pod that is kept could report it as a later task's result. A pod found in phase `Failed` or `Unknown` is deleted the same way, and a pod that is being deleted is never offered a task. A retry may run on any available pod. Admission rejects a `spec.timeout` that is not a whole number followed by `s`, `m`, `h` or `d`; before, it was ignored. The operator's tenant Role grants pods `delete` for this. See [the decision](docs/decisions/2026-12-24-delete-a-timed-out-agent-pod.md).
+
 ### Known gaps inherited from upstream
 
 - Nothing writes task history, so `historyConfig` and `recoveryMode` have no effect. See [the backlog item](docs/backlog/write-task-history-to-object-storage.md).

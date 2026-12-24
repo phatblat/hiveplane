@@ -7,7 +7,7 @@ use hiveplane_core::types::task::{AgentTask, AgentTaskStatus, TaskPhase};
 use hiveplane_history::{DEFAULT_MAX_CONTEXT_TOKENS, truncate_messages};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
-use kube::api::{ListParams, Patch, PatchParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
 use kube::{Api, Client, Resource, ResourceExt};
@@ -269,16 +269,10 @@ async fn reconcile_pending(
     let agent_ref = &task.spec.agent_ref;
     let lp = ListParams::default().labels(&format!("hiveplane.dev/agent={}", agent_ref));
     let pod_list = pods.list(&lp).await?;
-    let previous_pod = task
-        .status
-        .as_ref()
-        .filter(|status| status.attempts > 0)
-        .and_then(|status| status.assigned_pod.as_deref());
-
     let available_pod = pod_list
         .items
         .iter()
-        .find(|pod| pod_is_available_for_task(pod, previous_pod));
+        .find(|pod| pod_is_available_for_task(pod));
 
     let pod = match available_pod {
         Some(p) => p,
@@ -401,7 +395,13 @@ async fn reconcile_running(
             return Ok(Action::requeue(Duration::from_secs(5)));
         };
         if unix_now().saturating_sub(start) > timeout.as_secs() {
-            warn!(task = %name, "task timed out");
+            if let Some(pod_name) = &status.assigned_pod {
+                warn!(task = %name, pod = %pod_name, "task timed out; deleting its pod");
+                let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
+                delete_task_pod(&pods, pod_name).await?;
+            } else {
+                warn!(task = %name, "task timed out");
+            }
             return handle_failure(
                 task,
                 name,
@@ -499,6 +499,7 @@ async fn reconcile_running(
                 .unwrap_or("");
             if pod_phase == "Failed" || pod_phase == "Unknown" {
                 warn!(task = %name, pod_phase = %pod_phase, "assigned pod is no longer running");
+                delete_task_pod(&pods, &pod_name).await?;
                 return handle_failure(
                     task,
                     name,
@@ -985,16 +986,15 @@ fn preserve_recovery_fields(
     }
 }
 
-fn pod_is_available_for_task(pod: &Pod, previous_pod: Option<&str>) -> bool {
+fn pod_is_available_for_task(pod: &Pod) -> bool {
     let has_task = pod
         .metadata
         .annotations
         .as_ref()
         .and_then(|annotations| annotations.get("hiveplane.dev/assigned-task"))
         .is_some();
-    let same_as_previous = pod.metadata.name.as_deref() == previous_pod;
 
-    pod_is_ready(pod) && !has_task && !same_as_previous
+    pod_is_ready(pod) && pod.metadata.deletion_timestamp.is_none() && !has_task
 }
 
 fn pod_is_ready(pod: &Pod) -> bool {
@@ -1014,6 +1014,15 @@ fn pod_is_ready(pod: &Pod) -> bool {
         });
 
     phase_running && ready_condition
+}
+
+/// Delete a task's pod so its Deployment replaces it. A pod already gone is not an error.
+async fn delete_task_pod(pods: &Api<Pod>, pod_name: &str) -> Result<()> {
+    match pods.delete(pod_name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Remove task-related annotations from a pod after completion, freeing it for new tasks.

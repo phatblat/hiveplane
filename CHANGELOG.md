@@ -16,7 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 ### Changed
 
 - The proxy accepts request bodies up to 128 MiB (was 10 MiB) and answers 413 above that.
+- The operator's tenant Role grants pods `delete`, and admission rejects a `spec.timeout` the operator cannot read (it was ignored).
 
 ### Fixed
 
 - An Agent's `secretRef` now reaches the proxy sidecar as the provider's API key. Before, no cloud provider route was registered in an operator-managed pod.
+- A task that times out no longer leaves its pod busy. The operator deletes the pod and the Deployment replaces it, so the Agent takes the next task and the timed-out task's retry runs.
