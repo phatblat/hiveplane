@@ -418,7 +418,7 @@ fn intended_rules() -> Vec<IntendedRule> {
         IntendedRule {
             group: "",
             resource: "pods",
-            verbs: &["get", "list", "watch", "patch"],
+            verbs: &["get", "list", "watch", "patch", "delete"],
         },
         IntendedRule {
             group: "",
@@ -568,10 +568,7 @@ mod tests {
     fn broad_grants_flags_extra_verbs_on_intended_resources() {
         let findings = broad_grants(&[rule(&[""], &["pods"], &["get", "create", "delete"])]);
 
-        assert_eq!(
-            findings,
-            vec!["core pods allows extra verbs [create, delete]"]
-        );
+        assert_eq!(findings, vec!["core pods allows extra verbs [create]"]);
     }
 
     #[test]

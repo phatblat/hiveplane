@@ -8,6 +8,8 @@ use std::time::Duration;
 /// Every scenario, in run order. `bootstrap` creates and watches one namespace for each.
 const SCENARIOS: &[&str] = &[
     "agent-template-and-task",
+    "task-timeout-single-replica",
+    "task-timeout-queue-depth",
     "metering-token-usage",
     "budget-pause-enforcement",
     "budget-throttle-enforcement",
@@ -41,6 +43,12 @@ async fn live_operator_kind_suite() -> Result<()> {
             "agent-template-and-task",
             agent_template_and_task_execution
         );
+        run_scenario!(
+            &suite,
+            "task-timeout-single-replica",
+            task_timeout_single_replica
+        );
+        run_scenario!(&suite, "task-timeout-queue-depth", task_timeout_queue_depth);
         run_scenario!(&suite, "metering-token-usage", metering_token_usage);
         run_scenario!(&suite, "budget-pause-enforcement", budget_pause_enforcement);
         run_scenario!(
@@ -127,6 +135,116 @@ spec:
     if !history_ref.contains("/echo-agent/hello-task/") {
         bail!("expected historyRef to include agent/task path, got '{history_ref}'");
     }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios: task-timeout-single-replica, task-timeout-queue-depth
+// ---------------------------------------------------------------------------
+
+async fn task_timeout_single_replica(scenario: LiveScenario<'_>) -> Result<()> {
+    task_timeout_frees_pod(scenario, "minReplicas: 1\n    maxReplicas: 1").await
+}
+
+async fn task_timeout_queue_depth(scenario: LiveScenario<'_>) -> Result<()> {
+    task_timeout_frees_pod(
+        scenario,
+        "minReplicas: 1\n    maxReplicas: 2\n    metrics:\n      - type: QueueDepth\n        target: \"1\"",
+    )
+    .await
+}
+
+/// A task that times out retries on a replacement pod, and the next task is not left Pending.
+async fn task_timeout_frees_pod(scenario: LiveScenario<'_>, scaling: &str) -> Result<()> {
+    scenario.apply_echo_agent_rbac()?;
+
+    scenario.apply_yaml(&format!(
+        r#"apiVersion: hiveplane.dev/v1alpha1
+kind: Agent
+metadata:
+  name: timeout-agent
+  namespace: {namespace}
+spec:
+  template:
+    image: ghcr.io/hiveplane/echo-agent:latest
+    runtime: python
+    securityContext:
+      sandboxLevel: none
+  safety:
+    allowedPaths:
+      - /api/chat
+  scaling:
+    {scaling}
+"#,
+        namespace = scenario.namespace()
+    ))?;
+
+    scenario
+        .wait_for_phase(
+            "agent",
+            "timeout-agent",
+            "Running",
+            Duration::from_secs(120),
+        )
+        .await?;
+    scenario
+        .wait_for_pod_ready(
+            "hiveplane.dev/agent=timeout-agent",
+            Duration::from_secs(120),
+        )
+        .await?;
+
+    scenario.apply_yaml(&format!(
+        r#"apiVersion: hiveplane.dev/v1alpha1
+kind: AgentTask
+metadata:
+  name: slow-task
+  namespace: {namespace}
+spec:
+  agentRef: timeout-agent
+  input:
+    prompt: "SLOW_RESPONSE timeout check"
+  timeout: 20s
+  retries: 1
+"#,
+        namespace = scenario.namespace()
+    ))?;
+
+    let slow = scenario
+        .wait_for_phase("agenttask", "slow-task", "Failed", Duration::from_secs(300))
+        .await?;
+    let attempts = slow
+        .pointer("/status/attempts")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    if attempts != 2 {
+        bail!("expected the timed-out task to run 2 attempts, got {attempts}");
+    }
+
+    scenario.apply_yaml(&format!(
+        r#"apiVersion: hiveplane.dev/v1alpha1
+kind: AgentTask
+metadata:
+  name: after-timeout
+  namespace: {namespace}
+spec:
+  agentRef: timeout-agent
+  input:
+    prompt: "hello after timeout"
+  timeout: 2m
+  retries: 0
+"#,
+        namespace = scenario.namespace()
+    ))?;
+    scenario
+        .wait_for_phase(
+            "agenttask",
+            "after-timeout",
+            "Succeeded",
+            Duration::from_secs(240),
+        )
+        .await?;
 
     Ok(())
 }

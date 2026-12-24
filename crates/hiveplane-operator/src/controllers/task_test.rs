@@ -178,3 +178,41 @@ fn terminal_requeue_delay_is_deterministic_per_name() {
     let b = terminal_requeue_delay("task-a");
     assert_eq!(a, b);
 }
+
+fn pod(ready: bool, assigned: bool, deleting: bool) -> Pod {
+    let mut metadata = serde_json::json!({ "name": "agent-pod" });
+    if assigned {
+        metadata["annotations"] = serde_json::json!({ "hiveplane.dev/assigned-task": "task-a" });
+    }
+    if deleting {
+        metadata["deletionTimestamp"] = serde_json::json!("2026-01-01T00:00:00Z");
+    }
+    serde_json::from_value(serde_json::json!({
+        "metadata": metadata,
+        "status": {
+            "phase": "Running",
+            "conditions": [{ "type": "Ready", "status": if ready { "True" } else { "False" } }],
+        },
+    }))
+    .expect("pod fixture")
+}
+
+#[test]
+fn ready_unassigned_pod_is_available() {
+    assert!(pod_is_available_for_task(&pod(true, false, false)));
+}
+
+#[test]
+fn assigned_pod_is_not_available() {
+    assert!(!pod_is_available_for_task(&pod(true, true, false)));
+}
+
+#[test]
+fn terminating_pod_is_not_available() {
+    assert!(!pod_is_available_for_task(&pod(true, false, true)));
+}
+
+#[test]
+fn unready_pod_is_not_available() {
+    assert!(!pod_is_available_for_task(&pod(false, false, false)));
+}

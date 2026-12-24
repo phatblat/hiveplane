@@ -90,6 +90,13 @@ pub fn validate_agent_task(spec: &AgentTaskSpec) -> Vec<String> {
     if spec.input.prompt.trim().is_empty() {
         errors.push("spec.input.prompt: must not be empty".to_string());
     }
+    if let Some(timeout) = &spec.timeout
+        && crate::controllers::task::parse_duration(timeout).is_none()
+    {
+        errors.push(format!(
+            "spec.timeout: `{timeout}` must be a whole number followed by s, m, h or d (for example 10m)"
+        ));
+    }
     errors
 }
 
@@ -284,5 +291,21 @@ mod tests {
         let spec = minimal_task_spec("agent", "");
         let errors = validate_agent_task(&spec);
         assert!(errors.iter().any(|e| e.contains("prompt")));
+    }
+
+    #[test]
+    fn unparseable_timeout_fails() {
+        let mut spec = minimal_task_spec("agent", "prompt");
+        spec.timeout = Some("10min".to_string());
+        let errors = validate_agent_task(&spec);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("spec.timeout:"));
+    }
+
+    #[test]
+    fn parseable_timeout_passes() {
+        let mut spec = minimal_task_spec("agent", "prompt");
+        spec.timeout = Some("20s".to_string());
+        assert!(validate_agent_task(&spec).is_empty());
     }
 }
