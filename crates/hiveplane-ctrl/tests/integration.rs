@@ -373,3 +373,90 @@ async fn operator_push_then_stream_receives_enforcement_state() {
     assert_eq!(state.budget_remaining_tokens, 5000);
     assert_eq!(state.fail_mode, "open");
 }
+
+/// Start a proxy stream client against `url` and return its enforcement state channel.
+fn spawn_proxy_stream(
+    url: String,
+    fail_mode: &str,
+) -> (
+    tokio::sync::watch::Receiver<hiveplane_proxy::ctrl_stream_client::CachedEnforcementState>,
+    tokio::sync::mpsc::Sender<hiveplane_grpc::agent_stream_v1::MeteringEvent>,
+) {
+    let (enforcement_tx, enforcement_rx) = tokio::sync::watch::channel(
+        hiveplane_proxy::ctrl_stream_client::CachedEnforcementState {
+            fail_mode: fail_mode.into(),
+            ..Default::default()
+        },
+    );
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
+    hiveplane_proxy::ctrl_stream_client::spawn(
+        url,
+        "agent-a".into(),
+        "ns".into(),
+        String::new(),
+        None,
+        "/nonexistent".into(),
+        event_rx,
+        enforcement_tx,
+    );
+    (enforcement_rx, event_tx)
+}
+
+#[tokio::test]
+async fn proxy_stream_connects_to_ctrls_grpc_url() {
+    let (grpc_url, _http_url, store, _ledger) = spawn_ctrl().await;
+    store
+        .upsert(
+            "agent-a",
+            hiveplane_ctrl::agent_store::AgentConfig {
+                allowed_models: vec!["gpt-4o".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+
+    let (rx, _event_tx) = spawn_proxy_stream(grpc_url, "open");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        {
+            let state = rx.borrow();
+            if state.ctrl_connected && state.allowed_models == ["gpt-4o"] {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "proxy never received ctrl state over the gRPC URL"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn proxy_stream_does_not_connect_to_ctrls_http_url() {
+    let (_grpc_url, http_url, _store, _ledger) = spawn_ctrl().await;
+
+    let (rx, _event_tx) = spawn_proxy_stream(http_url, "open");
+
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(!rx.borrow().ctrl_connected);
+}
+
+#[tokio::test]
+async fn closed_proxy_stays_closed_when_ctrl_has_no_config_for_the_agent() {
+    // ctrl has no config for `agent-a` and answers with its default ("open").
+    let (grpc_url, _http_url, _store, _ledger) = spawn_ctrl().await;
+
+    let (rx, _event_tx) = spawn_proxy_stream(grpc_url, "closed");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !rx.borrow().ctrl_connected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "proxy never received ctrl state"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(rx.borrow().fail_mode, "closed");
+}

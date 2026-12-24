@@ -467,6 +467,42 @@ pub struct BudgetConfig {
     /// Allowlist of model names permitted for this agent. If None, all models are allowed.
     #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
+
+    /// What the proxy does without a ctrl connection: `open` serves requests, `closed` refuses them. Unset uses the operator's default.
+    #[serde(default)]
+    pub fail_mode: Option<FailMode>,
+}
+
+/// Proxy behaviour while hiveplane-ctrl is unreachable.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FailMode {
+    #[default]
+    Open,
+    Closed,
+}
+
+impl fmt::Display for FailMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FailMode::Open => write!(f, "open"),
+            FailMode::Closed => write!(f, "closed"),
+        }
+    }
+}
+
+impl std::str::FromStr for FailMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "open" => Ok(FailMode::Open),
+            "closed" => Ok(FailMode::Closed),
+            other => Err(format!(
+                "unknown fail mode `{other}`; expected open or closed"
+            )),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, JsonSchema, PartialEq)]

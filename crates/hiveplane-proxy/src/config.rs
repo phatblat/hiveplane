@@ -1,4 +1,4 @@
-use std::{env, fs, io};
+use std::env;
 
 const DEFAULT_OLLAMA_HOST: &str = "localhost";
 const DEFAULT_OLLAMA_PORT: &str = "11434";
@@ -54,8 +54,9 @@ pub struct Config {
     pub ctrl_address: Option<String>,
     /// Shared bearer token for hiveplane-ctrl gRPC auth (HIVEPLANE_CTRL_SHARED_TOKEN env var).
     pub ctrl_shared_token: Option<String>,
-    /// Projected workload identity token forwarded to hiveplane-ctrl, when available.
-    pub ctrl_workload_token: Option<String>,
+    /// File holding the projected workload identity token forwarded to hiveplane-ctrl
+    /// (HIVEPLANE_WORKLOAD_TOKEN_PATH env var). Read on every connection attempt.
+    pub ctrl_workload_token_path: String,
     /// Fail mode: "open" (default) or "closed" (HIVEPLANE_FAIL_MODE env var).
     pub fail_mode: String,
 }
@@ -63,21 +64,12 @@ pub struct Config {
 impl Config {
     /// Load configuration from environment variables with sensible defaults.
     pub fn from_env() -> Self {
-        Self::from_lookup_and_read(|key| env::var(key).ok(), |path| fs::read_to_string(path))
+        Self::from_lookup(|key| env::var(key).ok())
     }
 
-    #[cfg(test)]
     fn from_lookup<F>(lookup: F) -> Self
     where
         F: Fn(&str) -> Option<String>,
-    {
-        Self::from_lookup_and_read(lookup, |path| fs::read_to_string(path))
-    }
-
-    fn from_lookup_and_read<F, R>(lookup: F, read_to_string: R) -> Self
-    where
-        F: Fn(&str) -> Option<String>,
-        R: Fn(&str) -> io::Result<String>,
     {
         let port: u16 = lookup("PORT").and_then(|v| v.parse().ok()).unwrap_or(9099);
 
@@ -86,10 +78,6 @@ impl Config {
         let ollama_base_url = build_ollama_base_url(&ollama_host, &ollama_port);
         let workload_token_path = lookup("HIVEPLANE_WORKLOAD_TOKEN_PATH")
             .unwrap_or_else(|| DEFAULT_WORKLOAD_TOKEN_PATH.to_string());
-        let ctrl_workload_token = read_to_string(&workload_token_path)
-            .ok()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty());
 
         Self {
             port,
@@ -111,7 +99,7 @@ impl Config {
                 .unwrap_or(1),
             ctrl_address: lookup("HIVEPLANE_CTRL_ADDRESS"),
             ctrl_shared_token: lookup("HIVEPLANE_CTRL_SHARED_TOKEN"),
-            ctrl_workload_token,
+            ctrl_workload_token_path: workload_token_path,
             fail_mode: lookup("HIVEPLANE_FAIL_MODE").unwrap_or_else(|| "open".into()),
         }
     }
@@ -137,7 +125,7 @@ impl Default for Config {
             task_attempt: 1,
             ctrl_address: None,
             ctrl_shared_token: None,
-            ctrl_workload_token: None,
+            ctrl_workload_token_path: DEFAULT_WORKLOAD_TOKEN_PATH.to_string(),
             fail_mode: "open".into(),
         }
     }
@@ -178,34 +166,19 @@ mod tests {
     }
 
     #[test]
-    fn from_lookup_reads_workload_token_from_configured_path() {
-        let config = Config::from_lookup_and_read(
-            |key| match key {
-                "HIVEPLANE_WORKLOAD_TOKEN_PATH" => Some("/projected/workload-token".to_string()),
-                _ => None,
-            },
-            |path| {
-                assert_eq!(path, "/projected/workload-token");
-                Ok("projected-token\n".to_string())
-            },
-        );
+    fn from_lookup_uses_configured_workload_token_path() {
+        let config = Config::from_lookup(|key| match key {
+            "HIVEPLANE_WORKLOAD_TOKEN_PATH" => Some("/projected/workload-token".to_string()),
+            _ => None,
+        });
 
-        assert_eq!(
-            config.ctrl_workload_token.as_deref(),
-            Some("projected-token")
-        );
+        assert_eq!(config.ctrl_workload_token_path, "/projected/workload-token");
     }
 
     #[test]
-    fn from_lookup_keeps_workload_token_absent_when_file_is_missing() {
-        let config = Config::from_lookup_and_read(
-            |_| None,
-            |path| {
-                assert_eq!(path, DEFAULT_WORKLOAD_TOKEN_PATH);
-                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
-            },
-        );
+    fn from_lookup_defaults_workload_token_path() {
+        let config = Config::from_lookup(|_| None);
 
-        assert_eq!(config.ctrl_workload_token, None);
+        assert_eq!(config.ctrl_workload_token_path, DEFAULT_WORKLOAD_TOKEN_PATH);
     }
 }

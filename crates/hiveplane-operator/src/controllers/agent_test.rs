@@ -23,6 +23,13 @@ fn make_agent(name: &str) -> Agent {
     agent
 }
 
+fn proxy_settings() -> ProxySettings {
+    ProxySettings {
+        ctrl_grpc_url: "http://hiveplane-ctrl:9090".to_string(),
+        default_fail_mode: FailMode::Open,
+    }
+}
+
 fn pod_spec(dep: &Deployment) -> &PodSpec {
     dep.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
 }
@@ -58,7 +65,7 @@ fn build_deployment_uses_agent_template() {
         base_url: None,
     });
 
-    let dep = build_deployment(&agent, "default", 3, "http://hiveplane-operator:9091", None)
+    let dep = build_deployment(&agent, "default", 3, &proxy_settings(), None)
         .expect("deployment should build");
     let spec = dep.spec.as_ref().unwrap();
     let pod_spec = spec.template.spec.as_ref().unwrap();
@@ -85,14 +92,14 @@ fn build_deployment_uses_agent_template() {
 fn build_deployment_injects_ctrl_address_into_proxy() {
     let agent = make_agent("ctrl-address-agent");
 
-    let dep = build_deployment(&agent, "default", 1, "http://hiveplane-ctrl:8080", None)
+    let dep = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect("deployment should build");
     let proxy = &pod_spec(&dep).containers[1];
     let env = proxy.env.as_ref().expect("proxy env must be present");
 
     assert!(env.iter().any(|var| {
         var.name == "HIVEPLANE_CTRL_ADDRESS"
-            && var.value.as_deref() == Some("http://hiveplane-ctrl:8080")
+            && var.value.as_deref() == Some("http://hiveplane-ctrl:9090")
     }));
     assert!(
         env.iter().any(|var| {
@@ -109,7 +116,7 @@ fn build_deployment_injects_ctrl_shared_token_into_proxy_when_configured() {
         &agent,
         "default",
         1,
-        "http://hiveplane-ctrl:8080",
+        &proxy_settings(),
         Some("shared-token"),
     )
     .expect("deployment should build");
@@ -141,7 +148,7 @@ fn build_deployment_mounts_model_secret_into_proxy() {
         base_url: None,
     });
 
-    let dep = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    let dep = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect("deployment should build");
     let pod_spec = pod_spec(&dep);
     let proxy = &pod_spec.containers[1];
@@ -172,7 +179,7 @@ fn build_deployment_mounts_model_secret_into_proxy() {
 fn build_deployment_mounts_projected_workload_identity_token_into_proxy() {
     let agent = make_agent("workload-identity-agent");
 
-    let dep = build_deployment(&agent, "default", 1, "http://hiveplane-ctrl:8080", None)
+    let dep = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect("deployment should build");
     let pod_spec = pod_spec(&dep);
 
@@ -222,7 +229,7 @@ fn build_deployment_mounts_projected_workload_identity_token_into_proxy() {
 #[test]
 fn build_deployment_applies_strict_security_context_defaults() {
     let agent = make_agent("secure-agent");
-    let dep = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    let dep = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect("deployment should build");
     let pod_spec = pod_spec(&dep);
 
@@ -299,6 +306,7 @@ fn apply_budget_action_pauses_only_when_exceeded() {
         max_cost_per_day: None,
         action: Some(BudgetAction::Pause),
         allowed_models: None,
+        fail_mode: None,
     });
     agent.status = Some(AgentStatus {
         budget_status: Some(BudgetStatusValue::Exceeded),
@@ -339,7 +347,7 @@ fn build_deployment_rejects_resume_without_history_backend_and_root() {
         recovery_mode: Some(RecoveryMode::Resume),
     });
 
-    let error = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    let error = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect_err("invalid resume config");
 
     assert!(matches!(error, Error::Validation(_)));
@@ -353,6 +361,7 @@ fn build_agent_status_patch_projects_ctrl_usage_fields() {
         max_cost_per_day: Some(0.5),
         action: None,
         allowed_models: None,
+        fail_mode: None,
     });
     let usage = crate::ctrl_client::AgentUsage {
         tokens_this_hour: 100,
@@ -407,6 +416,7 @@ fn agent_with_allowed_models(models: Vec<String>) -> Agent {
         max_cost_per_day: None,
         action: None,
         allowed_models: Some(models),
+        fail_mode: None,
     });
     agent
 }
@@ -414,7 +424,7 @@ fn agent_with_allowed_models(models: Vec<String>) -> Agent {
 #[test]
 fn allowed_models_typo_rejected_against_known_provider_catalog() {
     let agent = agent_with_allowed_models(vec!["gpt-4o".into(), "gpt-4-typo".into()]);
-    let err = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    let err = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect_err("should reject typo");
     let msg = format!("{err}");
     assert!(msg.contains("gpt-4-typo"), "error must name typo: {msg}");
@@ -424,7 +434,7 @@ fn allowed_models_typo_rejected_against_known_provider_catalog() {
 #[test]
 fn allowed_models_empty_entry_rejected() {
     let agent = agent_with_allowed_models(vec!["gpt-4o".into(), "".into()]);
-    let err = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    let err = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect_err("empty entry should fail");
     assert!(format!("{err}").contains("empty"));
 }
@@ -432,7 +442,7 @@ fn allowed_models_empty_entry_rejected() {
 #[test]
 fn allowed_models_whitespace_entry_rejected() {
     let agent = agent_with_allowed_models(vec!["gpt-4o ".into()]);
-    let err = build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    let err = build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect_err("trailing space should fail");
     assert!(format!("{err}").contains("whitespace"));
 }
@@ -440,7 +450,7 @@ fn allowed_models_whitespace_entry_rejected() {
 #[test]
 fn allowed_models_known_entries_pass() {
     let agent = agent_with_allowed_models(vec!["gpt-4o".into(), "gpt-4o-mini".into()]);
-    build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect("known models should validate");
 }
 
@@ -454,14 +464,14 @@ fn allowed_models_custom_provider_skips_catalog_check() {
         secret_ref: None,
         base_url: None,
     });
-    build_deployment(&agent, "default", 1, "http://hiveplane-operator:9091", None)
+    build_deployment(&agent, "default", 1, &proxy_settings(), None)
         .expect("custom provider should skip strict known-name check");
 }
 
 #[test]
 fn ctrl_payload_no_budget_yields_none_fields() {
     let agent = make_agent("p");
-    let payload = build_ctrl_payload(&agent);
+    let payload = build_ctrl_payload(&agent, FailMode::Open);
     assert!(payload.budget.is_none());
     assert!(payload.allowed_models.is_none());
     assert!(payload.safety_mode.is_none());
@@ -476,8 +486,9 @@ fn ctrl_payload_maps_budget_spec() {
         max_cost_per_day: Some(10.0),
         action: Some(BudgetAction::Alert),
         allowed_models: Some(vec!["gpt-4o".into()]),
+        fail_mode: None,
     });
-    let payload = build_ctrl_payload(&agent);
+    let payload = build_ctrl_payload(&agent, FailMode::Open);
     let budget = payload.budget.expect("budget should be present");
     assert_eq!(budget.max_tokens_per_hour, Some(5_000));
     assert_eq!(budget.max_cost_per_day, Some(10.0));
@@ -488,7 +499,7 @@ fn ctrl_payload_maps_budget_spec() {
     assert_eq!(payload.fail_mode.as_deref(), Some("open"));
 }
 fn proxy_env_of(agent: &Agent) -> Vec<EnvVar> {
-    let dep = build_deployment(agent, "default", 1, "http://hiveplane-ctrl:8080", None)
+    let dep = build_deployment(agent, "default", 1, &proxy_settings(), None)
         .expect("deployment should build");
     pod_spec(&dep).containers[1]
         .env
@@ -605,4 +616,41 @@ fn build_deployment_sets_no_key_env_for_ollama() {
             .iter()
             .all(|var| !var.name.ends_with("_API_KEY"))
     );
+}
+
+#[test]
+fn agent_fail_mode_overrides_the_operator_default() {
+    let mut agent = make_agent("fail-mode-agent");
+    agent.spec.budget = Some(BudgetConfig {
+        max_tokens_per_hour: None,
+        max_cost_per_day: None,
+        action: None,
+        allowed_models: None,
+        fail_mode: Some(FailMode::Closed),
+    });
+
+    let payload = build_ctrl_payload(&agent, FailMode::Open);
+    assert_eq!(payload.fail_mode.as_deref(), Some("closed"));
+    let env = proxy_env_of(&agent);
+    assert!(env.iter().any(|var| {
+        var.name == "HIVEPLANE_FAIL_MODE" && var.value.as_deref() == Some("closed")
+    }));
+}
+
+#[test]
+fn operator_default_fail_mode_reaches_ctrl_and_proxy() {
+    let agent = make_agent("default-fail-mode-agent");
+    let settings = ProxySettings {
+        default_fail_mode: FailMode::Closed,
+        ..proxy_settings()
+    };
+
+    let payload = build_ctrl_payload(&agent, settings.default_fail_mode);
+    assert_eq!(payload.fail_mode.as_deref(), Some("closed"));
+    let dep =
+        build_deployment(&agent, "default", 1, &settings, None).expect("deployment should build");
+    let env = pod_spec(&dep).containers[1].env.clone().unwrap();
+    assert!(env.iter().any(|var| {
+        var.name == "HIVEPLANE_FAIL_MODE" && var.value.as_deref() == Some("closed")
+    }));
 }

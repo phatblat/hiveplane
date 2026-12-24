@@ -12,6 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - `spec.template.model.baseUrl`, an upstream base URL for the `openai`, `anthropic` and `google` providers.
 - `hiveplane_proxy_usage_unreadable_total`, which counts successful omp gateway responses the proxy could not meter.
 - `just omp-format-check`, which checks an omp version against the proxy's reading of the pi-native format.
+- `spec.budget.failMode` on an Agent, the chart value `ctrl.defaultFailMode`, and the operator setting `HIVEPLANE_CTRL_GRPC_ADDRESS`.
+- `just chart-test`, which checks the chart renders the invariants the fork relies on.
 
 ### Changed
 
@@ -22,3 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 
 - An Agent's `secretRef` now reaches the proxy sidecar as the provider's API key. Before, no cloud provider route was registered in an operator-managed pod.
 - A task that times out no longer leaves its pod busy. The operator deletes the pod and the Deployment replaces it, so the Agent takes the next task and the timed-out task's retry runs.
+- The proxy sidecar now connects to ctrl. The operator gave it ctrl's HTTP URL where it needs the gRPC one, so an Agent's allowlist and budget never reached it.
+- Closed mode refuses requests from a proxy that has never connected to ctrl, and after a 30 s grace once a connection drops. It did neither during the first minute of an outage.
+- A proxy reconnecting to ctrl after an hour presents a fresh workload token (the file was read once at startup).
+- The `gemini` route checks the model in the URL path against the allowlist. Requests without a `model` in the body failed with 400 before.
+- ctrl's NetworkPolicy admits agent pods from every watched namespace, not only its own.

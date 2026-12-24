@@ -50,17 +50,15 @@ impl CachedEnforcementState {
     /// Check if a request for `model` is allowed. Returns `None` to allow, or
     /// `Some(reason)` to block.
     pub fn check_allowed(&self, model: &str, grace_secs: u64) -> Option<String> {
-        if !self.ctrl_connected {
-            let elapsed = self
+        if !self.ctrl_connected
+            && self
                 .disconnected_since
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
-            if elapsed >= grace_secs {
-                return match self.fail_mode.as_str() {
-                    "closed" => Some("ctrl disconnected: fail-closed mode".into()),
-                    _ => None,
-                };
-            }
+                .is_none_or(|since| since.elapsed().as_secs() >= grace_secs)
+        {
+            return match self.fail_mode.as_str() {
+                "closed" => Some("ctrl disconnected: fail-closed mode".into()),
+                _ => None,
+            };
         }
 
         if !self.allow_traffic {
@@ -142,6 +140,14 @@ fn unix_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Read the projected workload identity token, trimmed; `None` when missing or empty.
+fn read_workload_token(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
 /// Spawn the ctrl gRPC stream client as a background task.
 ///
 /// - Sends `UsageSnapshot`s on connect and `MeteringEvent`s from `event_rx`.
@@ -155,7 +161,7 @@ pub fn spawn(
     namespace: String,
     task_id: String,
     shared_token: Option<String>,
-    workload_token: Option<String>,
+    workload_token_path: String,
     event_rx: mpsc::Receiver<MeteringEvent>,
     enforcement_tx: watch::Sender<CachedEnforcementState>,
 ) {
@@ -165,7 +171,7 @@ pub fn spawn(
         namespace,
         task_id,
         shared_token,
-        workload_token,
+        workload_token_path,
         event_rx,
         enforcement_tx,
     ));
@@ -177,7 +183,7 @@ async fn run(
     namespace: String,
     task_id: String,
     shared_token: Option<String>,
-    workload_token: Option<String>,
+    workload_token_path: String,
     mut event_rx: mpsc::Receiver<MeteringEvent>,
     enforcement_tx: watch::Sender<CachedEnforcementState>,
 ) {
@@ -190,7 +196,7 @@ async fn run(
             &namespace,
             &task_id,
             shared_token.as_deref(),
-            workload_token.as_deref(),
+            &workload_token_path,
             &mut event_rx,
             &enforcement_tx,
             &mut usage_accumulator,
@@ -205,11 +211,16 @@ async fn run(
                 "ctrl_stream: error, reconnecting"
             ),
         }
-        // Mark disconnected
+        let was_connected = enforcement_tx.borrow().ctrl_connected;
         enforcement_tx.send_modify(|s| {
-            s.ctrl_connected = false;
-            s.disconnected_since = Some(Instant::now());
+            if s.ctrl_connected {
+                s.ctrl_connected = false;
+                s.disconnected_since = Some(Instant::now());
+            }
         });
+        if was_connected {
+            backoff = Duration::from_secs(2);
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(RECONNECT_MAX_DELAY);
     }
@@ -221,7 +232,7 @@ async fn connect_and_stream(
     namespace: &str,
     task_id: &str,
     shared_token: Option<&str>,
-    workload_token: Option<&str>,
+    workload_token_path: &str,
     event_rx: &mut mpsc::Receiver<MeteringEvent>,
     enforcement_tx: &watch::Sender<CachedEnforcementState>,
     usage_accumulator: &mut UsageAccumulator,
@@ -230,6 +241,7 @@ async fn connect_and_stream(
         .connect()
         .await?;
     let mut client = AgentStreamServiceClient::new(channel);
+    let workload_token = read_workload_token(workload_token_path);
 
     let (sidecar_tx, sidecar_rx) = mpsc::channel::<SidecarMessage>(16);
 
@@ -249,7 +261,7 @@ async fn connect_and_stream(
         .stream(build_stream_request(
             sidecar_rx,
             shared_token,
-            workload_token,
+            workload_token.as_deref(),
         )?)
         .await?
         .into_inner();
@@ -279,13 +291,17 @@ async fn connect_and_stream(
             maybe_msg = ctrl_stream.message() => {
                 match maybe_msg? {
                     Some(CtrlMessage { payload: Some(CtrlPayload::State(s)) }) => {
+                        // The fail mode comes from the operator (`HIVEPLANE_FAIL_MODE`, the
+                        // same value it registers with ctrl). ctrl answers "open" for an agent
+                        // it has no config for, which must not downgrade a closed proxy.
+                        let fail_mode = enforcement_tx.borrow().fail_mode.clone();
                         let _ = enforcement_tx.send(CachedEnforcementState {
                             allow_traffic: s.allow_traffic,
                             budget_remaining_tokens: s.budget_remaining_tokens,
                             budget_remaining_cost_microdollars: s
                                 .budget_remaining_cost_microdollars,
                             allowed_models: s.allowed_models,
-                            fail_mode: s.fail_mode,
+                            fail_mode,
                             safety_allowed_paths: s.safety
                                 .map(|sc| sc.allowed_paths)
                                 .unwrap_or_default(),
@@ -373,6 +389,40 @@ mod tests {
             ..Default::default()
         };
         assert!(state.check_allowed("gpt-4o", 30).is_none());
+    }
+
+    #[test]
+    fn check_allowed_refuses_before_first_connection_in_closed_mode() {
+        let state = CachedEnforcementState {
+            fail_mode: "closed".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.check_allowed("gpt-4o", 30).as_deref(),
+            Some("ctrl disconnected: fail-closed mode")
+        );
+    }
+
+    #[test]
+    fn check_allowed_allows_before_first_connection_in_open_mode() {
+        let state = CachedEnforcementState::default();
+        assert!(state.check_allowed("gpt-4o", 30).is_none());
+    }
+
+    #[test]
+    fn read_workload_token_trims_and_ignores_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        assert_eq!(read_workload_token(path.to_str().unwrap()), None);
+
+        std::fs::write(&path, "  \n").unwrap();
+        assert_eq!(read_workload_token(path.to_str().unwrap()), None);
+
+        std::fs::write(&path, "projected-token\n").unwrap();
+        assert_eq!(
+            read_workload_token(path.to_str().unwrap()).as_deref(),
+            Some("projected-token")
+        );
     }
 
     #[test]

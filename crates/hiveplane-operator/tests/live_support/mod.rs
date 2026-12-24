@@ -53,6 +53,25 @@ USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/hiveplane-proxy"]
 "#;
 
+const CTRL_DOCKERFILE: &str = r#"FROM rust:1.90-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --bin hiveplane-ctrl
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=builder /workspace/target/release/hiveplane-ctrl /usr/local/bin/hiveplane-ctrl
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --home-dir /nonexistent --shell /usr/sbin/nologin app
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/hiveplane-ctrl"]
+"#;
+
 const API_DOCKERFILE: &str = r#"FROM rust:1.90-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
@@ -94,6 +113,7 @@ pub struct LiveSuite {
     operator_image_repository: String,
     operator_image_tag: String,
     proxy_image: String,
+    ctrl_image: String,
     echo_agent_image: String,
     api_image: String,
     reuse_cluster: bool,
@@ -142,6 +162,11 @@ impl LiveSuite {
             operator_image_tag,
             proxy_image: concat!(
                 "ghcr.io/hiveplane/hiveplane-proxy:",
+                env!("CARGO_PKG_VERSION")
+            )
+            .to_string(),
+            ctrl_image: concat!(
+                "ghcr.io/hiveplane/hiveplane-ctrl:",
                 env!("CARGO_PKG_VERSION")
             )
             .to_string(),
@@ -283,6 +308,13 @@ impl LiveSuite {
         self.load_image_into_kind(&self.proxy_image)?;
         fs::remove_dir_all(&proxy_stage)
             .with_context(|| format!("remove temporary stage {}", proxy_stage.display()))?;
+
+        eprintln!("==> building ctrl image '{}'", self.ctrl_image);
+        let ctrl_stage = self.create_workspace_stage("ctrl")?;
+        self.build_image_from_stage(&ctrl_stage, CTRL_DOCKERFILE, &self.ctrl_image)?;
+        self.load_image_into_kind(&self.ctrl_image)?;
+        fs::remove_dir_all(&ctrl_stage)
+            .with_context(|| format!("remove temporary stage {}", ctrl_stage.display()))?;
 
         eprintln!("==> building echo-agent image '{}'", self.echo_agent_image);
         self.run_capture(

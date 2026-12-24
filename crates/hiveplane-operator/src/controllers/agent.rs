@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use hiveplane_core::types::agent::{
-    Agent, AgentPhase, BudgetAction, BudgetStatusValue, Provider, ScalingConfig, ScalingMetricType,
-    TokenUsageStatus,
+    Agent, AgentPhase, BudgetAction, BudgetStatusValue, FailMode, Provider, ScalingConfig,
+    ScalingMetricType, TokenUsageStatus,
 };
 use hiveplane_core::types::task::{AgentTask, TaskPhase};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
@@ -25,7 +25,7 @@ use kube::runtime::watcher;
 use kube::{Api, Client, Resource, ResourceExt};
 use tracing::{error, info, warn};
 
-use crate::context::Context;
+use crate::context::{Context, ProxySettings};
 use crate::ctrl_client::{AgentUsage, CtrlClient};
 use crate::error::{Error, Result};
 use crate::metrics::{AgentLabels, ControllerLabels, Metrics, ReconcileLabels};
@@ -130,7 +130,7 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
         agent,
         &namespace,
         desired_replicas,
-        &ctx.ctrl_client.base_url,
+        &ctx.proxy_settings,
         ctx.ctrl_client.shared_token(),
     )?;
 
@@ -242,7 +242,7 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
         "Agent reconciled"
     );
 
-    let ctrl_payload = build_ctrl_payload(agent);
+    let ctrl_payload = build_ctrl_payload(agent, ctx.proxy_settings.default_fail_mode);
     if let Err(e) = ctx.ctrl_client.push_agent_config(&name, ctrl_payload).await {
         warn!(agent = %name, error = %e, "ctrl: failed to push config (non-fatal)");
     }
@@ -409,7 +409,20 @@ fn project_agent_usage(
     ))
 }
 
-fn build_ctrl_payload(agent: &Agent) -> crate::ctrl_client::AgentConfigPayload {
+/// The fail mode an Agent runs with: its own `spec.budget.failMode`, else the operator default.
+fn resolve_fail_mode(agent: &Agent, default: FailMode) -> FailMode {
+    agent
+        .spec
+        .budget
+        .as_ref()
+        .and_then(|b| b.fail_mode)
+        .unwrap_or(default)
+}
+
+fn build_ctrl_payload(
+    agent: &Agent,
+    default_fail_mode: FailMode,
+) -> crate::ctrl_client::AgentConfigPayload {
     use crate::ctrl_client::{AgentConfigPayload, BudgetPayload};
 
     let budget = agent.spec.budget.as_ref().map(|b| BudgetPayload {
@@ -433,7 +446,7 @@ fn build_ctrl_payload(agent: &Agent) -> crate::ctrl_client::AgentConfigPayload {
         budget,
         allowed_models,
         safety_mode,
-        fail_mode: Some("open".into()),
+        fail_mode: Some(resolve_fail_mode(agent, default_fail_mode).to_string()),
     }
 }
 
@@ -441,7 +454,7 @@ fn build_deployment(
     agent: &Agent,
     namespace: &str,
     replicas: i32,
-    ctrl_address: &str,
+    proxy_settings: &ProxySettings,
     ctrl_shared_token: Option<&str>,
 ) -> Result<Deployment> {
     let agent_name = agent.name_any();
@@ -470,7 +483,7 @@ fn build_deployment(
         agent,
         &agent_name,
         namespace,
-        ctrl_address,
+        proxy_settings,
         ctrl_shared_token,
     );
     let proxy_container = build_proxy_container(proxy_env, proxy_volume_mounts, scratch_mounts);
@@ -709,7 +722,7 @@ fn build_proxy_env(
     agent: &Agent,
     agent_name: &str,
     namespace: &str,
-    ctrl_address: &str,
+    proxy_settings: &ProxySettings,
     ctrl_shared_token: Option<&str>,
 ) -> Vec<EnvVar> {
     let mut proxy_env = vec![
@@ -730,12 +743,12 @@ fn build_proxy_env(
         },
         EnvVar {
             name: "HIVEPLANE_CTRL_ADDRESS".into(),
-            value: Some(ctrl_address.to_string()),
+            value: Some(proxy_settings.ctrl_grpc_url.clone()),
             ..Default::default()
         },
         EnvVar {
             name: "HIVEPLANE_FAIL_MODE".into(),
-            value: Some("open".into()),
+            value: Some(resolve_fail_mode(agent, proxy_settings.default_fail_mode).to_string()),
             ..Default::default()
         },
     ];
@@ -959,12 +972,14 @@ pub async fn run(
     client: Client,
     metrics: Arc<Metrics>,
     ctrl_client: Arc<CtrlClient>,
+    proxy_settings: ProxySettings,
     watch_namespaces: Vec<String>,
 ) -> anyhow::Result<()> {
     let ctx = Arc::new(Context {
         client: client.clone(),
         metrics: metrics.clone(),
         ctrl_client,
+        proxy_settings,
     });
 
     info!(namespaces = ?watch_namespaces, "starting Agent controllers");

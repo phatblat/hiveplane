@@ -195,6 +195,7 @@ mod tests {
             max_cost_per_day: None,
             action: None,
             allowed_models: Some(vec!["anthropic/claude-sonnet-5".to_string()]),
+            fail_mode: None,
         });
         assert!(validate_agent(&spec).is_empty());
     }
@@ -221,6 +222,7 @@ mod tests {
             max_cost_per_day: None,
             action: None,
             allowed_models: Some(vec!["gpt-4o".to_string(), "".to_string()]),
+            fail_mode: None,
         });
         let errors = validate_agent(&spec);
         assert!(errors.iter().any(|e| e.contains("allowedModels")));
@@ -248,6 +250,7 @@ mod tests {
             max_cost_per_day: None,
             action: None,
             allowed_models: Some(vec![" gpt-4o".to_string()]),
+            fail_mode: None,
         });
         let errors = validate_agent(&spec);
         assert!(errors.iter().any(|e| e.contains("whitespace")));
@@ -268,6 +271,7 @@ mod tests {
             max_cost_per_day: None,
             action: None,
             allowed_models: Some(vec!["gpt-4o-typo".to_string()]),
+            fail_mode: None,
         });
         let errors = validate_agent(&spec);
         assert!(errors.iter().any(|e| e.contains("not known")));

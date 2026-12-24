@@ -40,6 +40,12 @@ The request body limit is 128 MiB for every route (upstream: 10 MiB), and an ove
 
 When a Running task exceeds `spec.timeout`, the operator deletes the pod the task was assigned to and then runs the usual failure path, so the task is retried or marked `Failed` and the Deployment replaces the pod. The agent gets no cancellation signal, and a late `hiveplane.dev/task-result` from the timed-out attempt carries no task name, so a pod that is kept could report it as a later task's result. The operator deletes the pod only while it still carries that task's `hiveplane.dev/assigned-task`, so a stale `status.assignedPod` cannot kill another task's pod. A pod found in phase `Failed` or `Unknown` is deleted the same way, and a pod that is being deleted is never offered a task. A retry may run on any available pod. Admission rejects a `spec.timeout` that is not a whole number followed by `s`, `m`, `h` or `d`; before, it was ignored. The operator's tenant Role grants pods `delete` for this. See [the decision](docs/decisions/2026-12-24-delete-a-timed-out-agent-pod.md).
 
+### Proxies reach ctrl
+
+The operator gives every proxy sidecar ctrl's gRPC URL, `HIVEPLANE_CTRL_GRPC_ADDRESS` (default port 9090 of the `hiveplane-ctrl` Service), as the proxy's `HIVEPLANE_CTRL_ADDRESS`. The operator's own HTTP calls use ctrl's HTTP port. Before, the proxy was given the HTTP URL and its stream never connected, so no Agent's allowlist or budget reached it.
+
+What a proxy does without a ctrl connection is a setting: `spec.budget.failMode: open|closed` on an Agent, else the chart's `ctrl.defaultFailMode` (default `open`). In closed mode a proxy that has never received ctrl state refuses requests with 429, and after a connection drops it serves its cached state for 30 s and then refuses. The proxy re-reads its workload-identity token on every connection attempt, because the projected token expires after an hour. On the `gemini` route the model name is read from the URL path, where Gemini puts it, and a path containing `#`, `?`, a backslash or a dot segment is refused with 400, because the upstream URL is built from that path and could reach a model other than the one checked. ctrl's NetworkPolicy admits agent pods from every watched namespace, not only its own. See [the decision](docs/decisions/2026-12-24-connect-agent-proxies-to-ctrl.md).
+
 ### Known gaps inherited from upstream
 
 - Nothing writes task history, so `historyConfig` and `recoveryMode` have no effect. See [the backlog item](docs/backlog/write-task-history-to-object-storage.md).
