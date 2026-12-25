@@ -141,7 +141,14 @@ pub fn validate_agent_task(spec: &AgentTaskSpec) -> Vec<String> {
         && crate::controllers::task::parse_duration(timeout).is_none()
     {
         errors.push(format!(
-            "spec.timeout: `{timeout}` must be a whole number followed by s, m, h or d (for example 10m)"
+            "spec.timeout: `{timeout}` must be a positive whole number followed by s, m, h or d (for example 10m)"
+        ));
+    }
+    if let Some(timeout) = spec.approval.as_ref().and_then(|p| p.timeout.as_deref())
+        && crate::controllers::task::parse_duration(timeout).is_none()
+    {
+        errors.push(format!(
+            "spec.approval.timeout: `{timeout}` must be a positive whole number followed by s, m, h or d (for example 10m)"
         ));
     }
     errors
@@ -154,7 +161,7 @@ mod tests {
         AgentRuntime, AgentSpec, AgentTemplateSpec, BudgetConfig, HistoryConfig, ModelConfig,
         Provider, RecoveryMode,
     };
-    use hiveplane_core::types::task::{AgentTaskSpec, TaskInput};
+    use hiveplane_core::types::task::{AgentTaskSpec, ApprovalPolicy, TaskInput};
 
     fn minimal_agent_spec(image: &str) -> AgentSpec {
         AgentSpec {
@@ -589,6 +596,42 @@ mod tests {
     fn parseable_timeout_passes() {
         let mut spec = minimal_task_spec("agent", "prompt");
         spec.timeout = Some("20s".to_string());
+        spec.approval = Some(ApprovalPolicy {
+            required: true,
+            approvers: vec![],
+            timeout: Some("1h".to_string()),
+        });
         assert!(validate_agent_task(&spec).is_empty());
+    }
+
+    #[test]
+    fn zero_and_overflowing_timeouts_fail_for_task_and_approval() {
+        for bad in [
+            "0s",
+            "0m",
+            "0h",
+            "0d",
+            "999999999999999999d",
+            "999999999999999999h",
+            "999999999999999999m",
+        ] {
+            let mut task_spec = minimal_task_spec("agent", "prompt");
+            task_spec.timeout = Some(bad.to_string());
+            let task_errors = validate_agent_task(&task_spec);
+            assert_eq!(task_errors.len(), 1, "expected 1 error for `{bad}`");
+            assert!(task_errors[0].starts_with("spec.timeout:"));
+            assert!(task_errors[0].contains("positive whole number"));
+
+            let mut approval_spec = minimal_task_spec("agent", "prompt");
+            approval_spec.approval = Some(ApprovalPolicy {
+                required: true,
+                approvers: vec![],
+                timeout: Some(bad.to_string()),
+            });
+            let approval_errors = validate_agent_task(&approval_spec);
+            assert_eq!(approval_errors.len(), 1, "expected 1 error for `{bad}`");
+            assert!(approval_errors[0].starts_with("spec.approval.timeout:"));
+            assert!(approval_errors[0].contains("positive whole number"));
+        }
     }
 }
