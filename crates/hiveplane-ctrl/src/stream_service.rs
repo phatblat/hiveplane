@@ -220,19 +220,18 @@ async fn handle_stream(
                         .await;
                     break;
                 }
-                if h.namespace.trim().is_empty() || h.agent_id.trim().is_empty() {
-                    tracing::warn!(
-                        agent_id = %h.agent_id,
-                        ns = %h.namespace,
-                        "ctrl: rejected handshake with blank namespace or agent_id"
-                    );
-                    let _ = tx
-                        .send(Err(Status::invalid_argument(
-                            "handshake requires non-empty namespace and agent_id",
-                        )))
-                        .await;
-                    break;
-                }
+                let key = match AgentKey::try_new(h.namespace.clone(), h.agent_id.clone()) {
+                    Ok(key) => key,
+                    Err(reason) => {
+                        tracing::warn!(
+                            agent_id = %h.agent_id,
+                            ns = %h.namespace,
+                            "ctrl: rejected handshake with invalid namespace or agent_id"
+                        );
+                        let _ = tx.send(Err(Status::invalid_argument(reason))).await;
+                        break;
+                    }
+                };
                 if let (Some(verifier), Some(token)) =
                     (&workload_identity_verifier, workload_token.as_deref())
                 {
@@ -254,7 +253,6 @@ async fn handle_stream(
                         break;
                     }
                 }
-                let key = AgentKey::new(h.namespace.clone(), h.agent_id.clone());
                 let Some(lease) = active_streams.try_acquire(&key, &h.pod_name) else {
                     tracing::warn!(
                         agent_id = %key.agent_id,
@@ -1349,8 +1347,14 @@ mod tests {
         for (namespace, agent_id) in [
             ("", "agent-a"),
             ("   ", "agent-a"),
+            (" default ", "agent-a"),
+            ("ns/a", "agent-a"),
+            ("ns\n", "agent-a"),
             ("default", ""),
             ("default", "   "),
+            ("default", "agent-a "),
+            ("default", "agent/a"),
+            ("default", "agent\x00a"),
         ] {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             tx.send(namespaced_handshake_message(namespace, agent_id, "pod-1"))

@@ -96,13 +96,8 @@ impl CtrlClient {
         agent_id: &str,
         payload: AgentConfigPayload,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        validate_path_segment("namespace", namespace)?;
-        validate_path_segment("agent_id", agent_id)?;
-        let url = format!(
-            "{}/internal/agents/{}/{}/config",
-            self.base_url, namespace, agent_id
-        );
-        let mut request = self.http.post(&url).json(&payload);
+        let url = self.build_agent_url(namespace, agent_id, "config")?;
+        let mut request = self.http.post(url).json(&payload);
         if let Some(token) = self.shared_token() {
             request = request.bearer_auth(token);
         }
@@ -114,22 +109,40 @@ impl CtrlClient {
         namespace: &str,
         agent_id: &str,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        validate_path_segment("namespace", namespace)?;
-        validate_path_segment("agent_id", agent_id)?;
-        let url = format!(
-            "{}/internal/agents/{}/{}/usage",
-            self.base_url, namespace, agent_id
-        );
-        let mut request = self.http.get(&url);
+        let url = self.build_agent_url(namespace, agent_id, "usage")?;
+        let mut request = self.http.get(url);
         if let Some(token) = self.shared_token() {
             request = request.bearer_auth(token);
         }
         Ok(request)
     }
+
+    fn build_agent_url(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+        leaf: &str,
+    ) -> anyhow::Result<reqwest::Url> {
+        validate_path_segment("namespace", namespace)?;
+        validate_path_segment("agent_id", agent_id)?;
+        let mut url = reqwest::Url::parse(&self.base_url)
+            .map_err(|err| anyhow::anyhow!("ctrl_client: invalid base_url: {err}"))?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("ctrl_client: base_url cannot be a base"))?
+            .pop_if_empty()
+            .extend(["internal", "agents", namespace, agent_id, leaf]);
+        Ok(url)
+    }
 }
 
 fn validate_path_segment(label: &str, value: &str) -> anyhow::Result<()> {
-    if value.trim().is_empty() || value.contains('/') {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
         anyhow::bail!("ctrl_client: invalid {label}: {value:?}");
     }
     Ok(())
@@ -258,10 +271,26 @@ mod tests {
         for (namespace, agent_id) in [
             ("", "agent-a"),
             ("   ", "agent-a"),
+            (" team-a", "agent-a"),
             ("ns/a", "agent-a"),
+            ("ns\\a", "agent-a"),
+            ("ns?x=1", "agent-a"),
+            ("ns#frag", "agent-a"),
+            ("ns%2Fa", "agent-a"),
+            (".", "agent-a"),
+            ("..", "agent-a"),
+            ("ns\n", "agent-a"),
             ("default", ""),
             ("default", "   "),
+            ("default", "agent-a "),
             ("default", "agent/a"),
+            ("default", "agent\\a"),
+            ("default", "agent?x=1"),
+            ("default", "agent#frag"),
+            ("default", "agent%20a"),
+            ("default", "."),
+            ("default", ".."),
+            ("default", "agent\ta"),
         ] {
             assert!(
                 client

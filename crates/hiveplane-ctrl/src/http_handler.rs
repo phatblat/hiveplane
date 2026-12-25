@@ -88,9 +88,9 @@ async fn put_agent_config(
         return StatusCode::UNAUTHORIZED;
     }
 
-    if namespace.trim().is_empty() || agent_id.trim().is_empty() {
+    let Ok(key) = AgentKey::try_new(namespace, agent_id) else {
         return StatusCode::BAD_REQUEST;
-    }
+    };
 
     let body = match serde_json::from_slice::<AgentConfigRequest>(&body) {
         Ok(body) => body,
@@ -109,7 +109,6 @@ async fn put_agent_config(
         fail_mode: body.fail_mode.unwrap_or_else(|| "open".into()),
         budget_blocks: body.budget.as_ref().and_then(|b| b.action.as_deref()) != Some("alert"),
     };
-    let key = AgentKey::new(namespace, agent_id);
     state.store.upsert(&key, config).await;
     tracing::info!(
         namespace = %key.namespace,
@@ -135,11 +134,10 @@ async fn get_agent_usage(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    if namespace.trim().is_empty() || agent_id.trim().is_empty() {
+    let Ok(key) = AgentKey::try_new(namespace, agent_id) else {
         return Err(StatusCode::BAD_REQUEST);
-    }
+    };
 
-    let key = AgentKey::new(namespace, agent_id);
     let (tokens_this_hour, cost_microdollars_today) = state.ledger.snapshot(&key).await;
     Ok(Json(AgentUsageResponse {
         tokens_this_hour,
@@ -410,8 +408,14 @@ mod tests {
         for (method, uri) in [
             (Method::POST, "/internal/agents/%20/agent-a/config"),
             (Method::POST, "/internal/agents/default/%20/config"),
+            (Method::POST, "/internal/agents/%20default/agent-a/config"),
+            (Method::POST, "/internal/agents/ns%2Fa/agent-a/config"),
+            (Method::POST, "/internal/agents/default/agent%0Aa/config"),
             (Method::GET, "/internal/agents/%20/agent-a/usage"),
             (Method::GET, "/internal/agents/default/%20/usage"),
+            (Method::GET, "/internal/agents/default%20/agent-a/usage"),
+            (Method::GET, "/internal/agents/ns%2Fa/agent-a/usage"),
+            (Method::GET, "/internal/agents/default/agent%0Aa/usage"),
         ] {
             let resp = app
                 .clone()

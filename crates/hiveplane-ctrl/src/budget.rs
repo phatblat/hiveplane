@@ -304,29 +304,39 @@ impl BudgetLedger {
         }
     }
 
-    /// Export the current aggregate totals for durable checkpointing.
+    /// Export the current aggregate totals for durable checkpointing, pruning entries whose
+    /// rolling windows have expired to zero.
     pub async fn export_checkpoint(&self) -> Vec<BudgetCheckpointEntry> {
         let mut g = self.inner.write().await;
-        let mut entries = g
-            .iter_mut()
-            .map(|(key, budget)| BudgetCheckpointEntry {
+        let mut entries = Vec::new();
+        g.retain(|key, budget| {
+            let tokens_this_hour = budget.tokens_this_hour();
+            let cost_microdollars_today = budget.cost_today_microdollars();
+            if tokens_this_hour == 0 && cost_microdollars_today == 0 {
+                return false;
+            }
+            entries.push(BudgetCheckpointEntry {
                 namespace: key.namespace.clone(),
                 agent_id: key.agent_id.clone(),
-                tokens_this_hour: budget.tokens_this_hour(),
-                cost_microdollars_today: budget.cost_today_microdollars(),
-            })
-            .collect::<Vec<_>>();
+                tokens_this_hour,
+                cost_microdollars_today,
+            });
+            true
+        });
         entries.sort_by(|left, right| {
             (&left.namespace, &left.agent_id).cmp(&(&right.namespace, &right.agent_id))
         });
         entries
     }
 
-    /// Restore aggregate totals from a durable checkpoint.
+    /// Restore aggregate totals from a durable checkpoint, skipping zero-usage entries.
     pub async fn restore_checkpoint(&self, entries: Vec<BudgetCheckpointEntry>) {
         let mut g = self.inner.write().await;
         g.clear();
         for entry in entries {
+            if entry.tokens_this_hour == 0 && entry.cost_microdollars_today == 0 {
+                continue;
+            }
             let mut budget = AgentBudget::new();
             budget.replace_checkpoint(entry.tokens_this_hour, entry.cost_microdollars_today);
             g.insert(AgentKey::new(entry.namespace, entry.agent_id), budget);
@@ -624,5 +634,39 @@ mod tests {
             .ingest_snapshot_for_pod(&agent, "pod-a", 130, 6_000, Duration::ZERO, Duration::ZERO)
             .await;
         assert_eq!(ledger.snapshot(&agent).await, (230, 13_000));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_prunes_zero_usage_entries_on_export_and_restore() {
+        let ledger = BudgetLedger::new();
+        ledger
+            .restore_checkpoint(vec![
+                BudgetCheckpointEntry {
+                    namespace: String::new(),
+                    agent_id: "legacy-expired".to_string(),
+                    tokens_this_hour: 0,
+                    cost_microdollars_today: 0,
+                },
+                BudgetCheckpointEntry {
+                    namespace: "team-a".to_string(),
+                    agent_id: "active".to_string(),
+                    tokens_this_hour: 50,
+                    cost_microdollars_today: 0,
+                },
+            ])
+            .await;
+        // Recording a zero-usage event creates no durable entry on export.
+        ledger.record(&AgentKey::new("team-b", "idle"), 0, 0).await;
+
+        let exported = ledger.export_checkpoint().await;
+        assert_eq!(
+            exported,
+            vec![BudgetCheckpointEntry {
+                namespace: "team-a".to_string(),
+                agent_id: "active".to_string(),
+                tokens_this_hour: 50,
+                cost_microdollars_today: 0,
+            }]
+        );
     }
 }

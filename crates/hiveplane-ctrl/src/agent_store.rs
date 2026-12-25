@@ -18,6 +18,33 @@ impl AgentKey {
             agent_id: agent_id.into(),
         }
     }
+
+    /// Construct an `AgentKey` after rejecting empty, dot, whitespace, control, or `/` values.
+    pub fn try_new(
+        namespace: impl Into<String>,
+        agent_id: impl Into<String>,
+    ) -> Result<Self, &'static str> {
+        let namespace = namespace.into();
+        let agent_id = agent_id.into();
+        if !is_valid_identifier(&namespace) || !is_valid_identifier(&agent_id) {
+            return Err(
+                "namespace and agent_id must be non-empty without whitespace, control characters, or '/'",
+            );
+        }
+        Ok(Self {
+            namespace,
+            agent_id,
+        })
+    }
+}
+
+fn is_valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/')
 }
 
 impl fmt::Display for AgentKey {
