@@ -51,8 +51,6 @@ pub fn validate_agent(spec: &AgentSpec) -> Vec<String> {
     if let Some(budget) = &spec.budget
         && let Some(models) = &budget.allowed_models
     {
-        let provider = spec.template.model.as_ref().map(|model| &model.provider);
-        let known_models = provider.and_then(|provider| provider.known_models());
         for (i, model) in models.iter().enumerate() {
             if model.trim().is_empty() {
                 errors.push(format!("spec.budget.allowedModels[{i}]: must not be empty"));
@@ -64,14 +62,9 @@ pub fn validate_agent(spec: &AgentSpec) -> Vec<String> {
                 ));
                 continue;
             }
-            if let Some(catalog) = known_models
-                && !catalog.contains(&model.as_str())
-            {
-                let provider_name = provider
-                    .map(|provider| provider.to_string())
-                    .unwrap_or_default();
+            if model.chars().any(char::is_control) {
                 errors.push(format!(
-                    "spec.budget.allowedModels[{i}]: `{model}` is not known for provider `{provider_name}`"
+                    "spec.budget.allowedModels[{i}]: must not contain control characters"
                 ));
             }
         }
@@ -257,24 +250,64 @@ mod tests {
     }
 
     #[test]
-    fn unknown_allowed_model_for_known_provider_fails() {
-        let mut spec = minimal_agent_spec("img:v1");
-        spec.template.model = Some(ModelConfig {
-            profile_ref: None,
-            provider: Provider::OpenAI,
-            name: "gpt-4o".to_string(),
-            secret_ref: None,
-            base_url: None,
-        });
-        spec.budget = Some(BudgetConfig {
-            max_tokens_per_hour: None,
-            max_cost_per_day: None,
-            action: None,
-            allowed_models: Some(vec!["gpt-4o-typo".to_string()]),
-            fail_mode: None,
-        });
-        let errors = validate_agent(&spec);
-        assert!(errors.iter().any(|e| e.contains("not known")));
+    fn current_model_names_accepted_for_all_providers() {
+        let cases = [
+            (Provider::OpenAI, "gpt-5", None),
+            (Provider::Anthropic, "claude-sonnet-4-6", None),
+            (Provider::Google, "gemini-2.5-pro", None),
+            (Provider::Ollama, "llama3.3:70b", None),
+            (
+                Provider::Omp,
+                "anthropic/claude-sonnet-5",
+                Some("http://host.docker.internal:4000"),
+            ),
+            (Provider::Custom("vllm".into()), "my-org/custom-model", None),
+        ];
+
+        for (provider, model_name, base_url) in cases {
+            let mut spec = minimal_agent_spec("img:v1");
+            spec.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider: provider.clone(),
+                name: model_name.to_string(),
+                secret_ref: None,
+                base_url: base_url.map(str::to_string),
+            });
+            spec.budget = Some(BudgetConfig {
+                max_tokens_per_hour: None,
+                max_cost_per_day: None,
+                action: None,
+                allowed_models: Some(vec![model_name.to_string()]),
+                fail_mode: None,
+            });
+            let errors = validate_agent(&spec);
+            assert!(
+                errors.is_empty(),
+                "expected `{model_name}` to be accepted for provider `{provider}`, got: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_characters_in_allowed_models_fail() {
+        for bad_model in ["gpt-5\x00", "gpt-5\x1b"] {
+            let mut spec = minimal_agent_spec("img:v1");
+            spec.budget = Some(BudgetConfig {
+                max_tokens_per_hour: None,
+                max_cost_per_day: None,
+                action: None,
+                allowed_models: Some(vec![bad_model.to_string()]),
+                fail_mode: None,
+            });
+            let errors = validate_agent(&spec);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e
+                        == "spec.budget.allowedModels[0]: must not contain control characters"),
+                "expected control character error for `{bad_model:?}`, got: {errors:?}"
+            );
+        }
     }
 
     #[test]

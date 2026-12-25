@@ -131,29 +131,6 @@ impl fmt::Display for Provider {
     }
 }
 
-impl Provider {
-    /// Models known to this provider. Used for admission-time validation of
-    /// `budget.allowedModels` so typos are surfaced before runtime instead of
-    /// silently letting `nothing` (or `everything`) through enforcement checks.
-    ///
-    /// Returns `None` for `Custom` providers — caller should skip strict
-    /// validation in that case.
-    pub fn known_models(&self) -> Option<&'static [&'static str]> {
-        match self {
-            Provider::OpenAI => Some(&["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"]),
-            Provider::Anthropic => Some(&[
-                "claude-3-5-sonnet-20241022",
-                "claude-3-5-haiku-20241022",
-                "claude-3-opus-20240229",
-            ]),
-            Provider::Google => Some(&["gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"]),
-            Provider::Ollama => Some(&["llama3", "llama3.2"]),
-            // The gateway's client token decides which models are reachable.
-            Provider::Omp | Provider::Custom(_) => None,
-        }
-    }
-}
-
 impl Serialize for Provider {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_string())

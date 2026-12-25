@@ -423,13 +423,18 @@ fn agent_with_allowed_models(models: Vec<String>) -> Agent {
 }
 
 #[test]
-fn allowed_models_typo_rejected_against_known_provider_catalog() {
-    let agent = agent_with_allowed_models(vec!["gpt-4o".into(), "gpt-4-typo".into()]);
+fn allowed_models_current_model_names_accepted() {
+    let agent = agent_with_allowed_models(vec!["gpt-5".into(), "claude-sonnet-4-6".into()]);
+    build_deployment(&agent, "default", 1, &proxy_settings(), None)
+        .expect("current model names should validate");
+}
+
+#[test]
+fn allowed_models_control_character_entry_rejected() {
+    let agent = agent_with_allowed_models(vec!["gpt-5\x00".into()]);
     let err = build_deployment(&agent, "default", 1, &proxy_settings(), None)
-        .expect_err("should reject typo");
-    let msg = format!("{err}");
-    assert!(msg.contains("gpt-4-typo"), "error must name typo: {msg}");
-    assert!(msg.contains("not known"), "error must explain why: {msg}");
+        .expect_err("control character entry should fail");
+    assert!(format!("{err}").contains("control characters"));
 }
 
 #[test]

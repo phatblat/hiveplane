@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - The proxy accepts request bodies up to 128 MiB (was 10 MiB) and answers 413 above that.
 - Model prices are refreshed and parsed once at proxy startup. `HIVEPLANE_PRICING_PATH` is replaced by `HIVEPLANE_PRICING_JSON`, and omp's cost comes from omp's own `usage.cost.total`. With `maxCostPerDay` set, a model without a price is refused with 429 instead of counted as free.
 - The operator's tenant Role grants pods `delete`, and admission rejects a `spec.timeout` the operator cannot read (it was ignored).
+- Admission no longer restricts `spec.budget.allowedModels` to a hardcoded 2024 provider catalog; any non-empty model name without whitespace or control characters is accepted (`2026-12-24-accept-any-model-name-in-allowedmodels`).
 
 ### Fixed
 
