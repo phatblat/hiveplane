@@ -178,7 +178,8 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
     let netpol_name = format!("agent-{}-netpol", name);
 
     if network::needs_network_policy(agent) {
-        let netpol = network::build_network_policy(agent, &namespace).await;
+        let ctrl_target = ctx.proxy_settings.ctrl_egress_target();
+        let netpol = network::build_network_policy(agent, &namespace, &ctrl_target).await;
         netpol_api
             .patch(&netpol_name, &ssapply, &Patch::Apply(&netpol))
             .await?;

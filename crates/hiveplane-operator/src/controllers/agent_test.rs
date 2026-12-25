@@ -26,6 +26,7 @@ fn make_agent(name: &str) -> Agent {
 fn proxy_settings() -> ProxySettings {
     ProxySettings {
         ctrl_grpc_url: "http://hiveplane-ctrl:9090".to_string(),
+        ctrl_namespace: "hiveplane".to_string(),
         default_fail_mode: FailMode::Open,
         pricing_json: None,
     }
