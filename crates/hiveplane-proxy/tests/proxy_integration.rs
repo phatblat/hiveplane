@@ -1522,6 +1522,40 @@ async fn omp_route_meters_the_cost_omp_reports() {
 }
 
 #[tokio::test]
+async fn omp_route_falls_back_to_price_table_when_reported_cost_is_zero() {
+    let gateway = MockServer::start().await;
+    // PI_STREAM has input=81, cacheRead=30 (111 input total), output=7, cost.total=0.
+    // claude-sonnet-4-6: $3/1M input + $15/1M output
+    // = (111 * 3 + 7 * 15) = 333 + 105 = 438 microdollars.
+    Mock::given(method("POST"))
+        .and(path("/v1/pi/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(PI_STREAM, "text/event-stream"))
+        .mount(&gateway)
+        .await;
+    let (base, _handle) =
+        spawn_proxy_with_enforcement(omp_config(&gateway), cost_limited_enforcement()).await;
+
+    let request = PI_REQUEST.replace("mock/mock-model", "anthropic/claude-sonnet-4-6");
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("Content-Type", "application/json")
+        .body(request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+
+    let metrics = metrics_text(&base).await;
+    assert!(
+        metrics.contains(
+            r#"hiveplane_proxy_cost_usd_total{provider="OmpGateway",model="anthropic/claude-sonnet-4-6"} 438"#
+        ),
+        "zero reported cost with non-zero tokens must fall back to PriceTable, got: {metrics}"
+    );
+}
+
+#[tokio::test]
 async fn omp_model_field_cannot_shadow_model_id_against_allowlist() {
     let gateway = MockServer::start().await;
     Mock::given(method("POST"))

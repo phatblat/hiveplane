@@ -53,6 +53,16 @@ async fn main() -> Result<()> {
     }
 
     let control_plane_config = config::ControlPlaneConfig::from_env()?;
+    let pricing_json = match std::env::var(hiveplane_operator::context::PROXY_PRICING_JSON_ENV) {
+        Ok(raw) => hiveplane_operator::context::parse_proxy_pricing_json(Some(&raw))?,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!(
+                "{} must be valid UTF-8",
+                hiveplane_operator::context::PROXY_PRICING_JSON_ENV
+            );
+        }
+    };
     let client = Client::try_default().await?;
 
     let watch_namespaces_raw = std::env::var("WATCH_NAMESPACES")
@@ -161,9 +171,7 @@ async fn main() -> Result<()> {
     let proxy_settings = hiveplane_operator::context::ProxySettings {
         ctrl_grpc_url,
         default_fail_mode,
-        pricing_json: std::env::var("HIVEPLANE_PROXY_PRICING_JSON")
-            .ok()
-            .filter(|raw| !raw.trim().is_empty()),
+        pricing_json,
     };
     let ctrl_shared_token = std::env::var("HIVEPLANE_CTRL_SHARED_TOKEN").ok();
     let ctrl_client = Arc::new(

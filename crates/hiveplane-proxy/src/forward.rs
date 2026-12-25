@@ -260,7 +260,7 @@ pub async fn forward_request(
                 .proxy_metrics
                 .cost_microdollars_total
                 .get_or_create(&labels)
-                .inc_by((usage.cost_usd * 1_000_000.0) as u64);
+                .inc_by(usd_to_microdollars_u64(usage.cost_usd));
 
             // Send metering event to hiveplane-ctrl.
             let event = build_metering_event(&model_name, usage);
@@ -663,7 +663,14 @@ fn build_metering_event(model_name: &str, usage: &UsageRecord) -> MeteringEvent 
 }
 
 fn usd_to_microdollars(cost_usd: f64) -> i64 {
-    (cost_usd.max(0.0) * 1_000_000.0).round() as i64
+    if !cost_usd.is_finite() || cost_usd <= 0.0 {
+        return 0;
+    }
+    (cost_usd * 1_000_000.0).round() as i64
+}
+
+fn usd_to_microdollars_u64(cost_usd: f64) -> u64 {
+    usd_to_microdollars(cost_usd) as u64
 }
 
 /// Captured state passed to the stream-completion task.
@@ -708,7 +715,7 @@ async fn flush_at_stream_end(mut rx: tokio::sync::mpsc::Receiver<Bytes>, ctx: St
         ctx.proxy_metrics
             .cost_microdollars_total
             .get_or_create(&labels)
-            .inc_by((usage.cost_usd * 1_000_000.0) as u64);
+            .inc_by(usd_to_microdollars_u64(usage.cost_usd));
 
         // Send metering event to hiveplane-ctrl.
         let event = build_metering_event(&ctx.model, usage);
@@ -1111,6 +1118,31 @@ mod tests {
         assert_eq!(event.output_tokens, 50);
         assert_eq!(event.cost_microdollars, 7_500);
         assert!(event.timestamp_ms > 0);
+    }
+
+    #[test]
+    fn test_usd_to_microdollars_rounds_and_guards_non_finite_consistently() {
+        for (cost_usd, expected) in [
+            (0.0000016, 2),
+            (0.0000014, 1),
+            (0.0075, 7_500),
+            (0.0, 0),
+            (-1.0, 0),
+            (f64::NAN, 0),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+        ] {
+            assert_eq!(
+                usd_to_microdollars(cost_usd),
+                expected,
+                "i64 mismatch for {cost_usd}"
+            );
+            assert_eq!(
+                usd_to_microdollars_u64(cost_usd),
+                expected as u64,
+                "u64 mismatch for {cost_usd}"
+            );
+        }
     }
 
     #[test]
