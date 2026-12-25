@@ -32,6 +32,7 @@ pub struct AgentConfigRequest {
 pub struct BudgetRequest {
     pub max_tokens_per_hour: Option<u64>,
     pub max_cost_per_day: Option<f64>,
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +93,7 @@ async fn put_agent_config(
         allowed_models: body.allowed_models.unwrap_or_default(),
         safety_mode: body.safety_mode.unwrap_or_else(|| "monitor".into()),
         fail_mode: body.fail_mode.unwrap_or_else(|| "open".into()),
+        budget_blocks: body.budget.as_ref().and_then(|b| b.action.as_deref()) != Some("alert"),
     };
     state.store.upsert(&agent_id, config).await;
     tracing::info!(agent_id = %agent_id, "ctrl: agent config updated");
@@ -233,5 +235,32 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn put_config_maps_budget_action_to_budget_blocks() {
+        for (action_json, expected_blocks) in [
+            (r#"{"budget":{"action":"alert"}}"#, false),
+            (r#"{"budget":{"action":"pause"}}"#, true),
+            (r#"{"budget":{"action":"throttle"}}"#, true),
+            (r#"{"budget":{"max_tokens_per_hour":100}}"#, true),
+        ] {
+            let store = make_store().await;
+            let app = router(Arc::clone(&store));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/agents/agent-action/config")
+                        .header("content-type", "application/json")
+                        .body(Body::from(action_json))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cfg = store.get("agent-action").await.expect("config stored");
+            assert_eq!(cfg.budget_blocks, expected_blocks, "for {action_json}");
+        }
     }
 }

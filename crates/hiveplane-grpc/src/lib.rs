@@ -29,6 +29,7 @@ mod agent_stream_tests {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-1".into(),
+                pod_name: "pod-1".into(),
             })),
         });
     }
@@ -60,6 +61,7 @@ mod agent_stream_tests {
                     injection_mode: "enforce".into(),
                     allowed_paths: vec!["/v1/chat/completions".into()],
                 }),
+                cost_limited: true,
             })),
         });
     }

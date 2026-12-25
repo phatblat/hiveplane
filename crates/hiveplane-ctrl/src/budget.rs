@@ -35,6 +35,14 @@ impl Window {
         self.events.push((Instant::now(), amount));
     }
 
+    /// Raise the window total to at least `amount`; never lowers it.
+    fn raise_to(&mut self, amount: u64) {
+        let current = self.total();
+        if amount > current {
+            self.events.push((Instant::now(), amount - current));
+        }
+    }
+
     fn total(&mut self) -> u64 {
         self.prune();
         self.events.iter().map(|(_, v)| v).sum()
@@ -69,6 +77,11 @@ impl AgentBudget {
         self.cost_window.replace(cost_microdollars);
     }
 
+    fn raise_to(&mut self, tokens: u64, cost_microdollars: u64) {
+        self.tokens_window.raise_to(tokens);
+        self.cost_window.raise_to(cost_microdollars);
+    }
+
     fn tokens_this_hour(&mut self) -> u64 {
         self.tokens_window.total()
     }
@@ -99,7 +112,7 @@ impl BudgetLedger {
         (entry.tokens_this_hour(), entry.cost_today_microdollars())
     }
 
-    /// Replace current aggregate totals for an agent from a sidecar snapshot.
+    /// Raise an agent's totals to at least a sidecar snapshot; never lowers them.
     pub async fn ingest_snapshot(
         &self,
         agent_id: &str,
@@ -110,7 +123,7 @@ impl BudgetLedger {
         let entry = g
             .entry(agent_id.to_string())
             .or_insert_with(AgentBudget::new);
-        entry.replace_snapshot(tokens, cost_microdollars);
+        entry.raise_to(tokens, cost_microdollars);
         (entry.tokens_this_hour(), entry.cost_today_microdollars())
     }
 
@@ -208,18 +221,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ingest_snapshot_replaces_current_totals() {
+    async fn snapshot_never_lowers_recorded_usage() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-snapshot", 800, 250_000).await;
-        ledger.record("agent-snapshot", 200, 50_000).await;
+        ledger.record("agent-snapshot", 100, 5_000).await;
 
-        ledger
-            .ingest_snapshot("agent-snapshot", 1200, 150_000)
-            .await;
+        ledger.ingest_snapshot("agent-snapshot", 0, 0).await;
 
-        let (tokens, cost) = ledger.snapshot("agent-snapshot").await;
-        assert_eq!(tokens, 1200);
-        assert_eq!(cost, 150_000);
+        assert_eq!(ledger.snapshot("agent-snapshot").await, (100, 5_000));
+    }
+
+    #[tokio::test]
+    async fn snapshot_raises_usage_to_the_snapshot() {
+        let ledger = BudgetLedger::new();
+        ledger.record("agent-snapshot", 100, 5_000).await;
+
+        ledger.ingest_snapshot("agent-snapshot", 150, 7_000).await;
+
+        assert_eq!(ledger.snapshot("agent-snapshot").await, (150, 7_000));
     }
 
     #[tokio::test]

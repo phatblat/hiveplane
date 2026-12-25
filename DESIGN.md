@@ -46,6 +46,12 @@ The operator gives every proxy sidecar ctrl's gRPC URL, `HIVEPLANE_CTRL_GRPC_ADD
 
 What a proxy does without a ctrl connection is a setting: `spec.budget.failMode: open|closed` on an Agent, else the chart's `ctrl.defaultFailMode` (default `open`). In closed mode a proxy that has never received ctrl state refuses requests with 429, and after a connection drops it serves its cached state for 30 s and then refuses. The proxy re-reads its workload-identity token on every connection attempt, because the projected token expires after an hour. On the `gemini` route the model name is read from the URL path, where Gemini puts it, and a path containing `#`, `?`, a backslash or a dot segment is refused with 400, because the upstream URL is built from that path and could reach a model other than the one checked. ctrl's NetworkPolicy admits agent pods from every watched namespace, not only its own. See [the decision](docs/decisions/2026-12-24-connect-agent-proxies-to-ctrl.md).
 
+### Budgets
+
+ctrl recomputes each proxy's enforcement state every 10 s and whenever the Agent's config changes, so a spent budget lifts when the window moves without the proxy reconnecting. A proxy's usage snapshot only raises ctrl's totals, never lowers them, so a restarted proxy does not reset an Agent's usage. The proxy's handshake names its pod, and ctrl accepts one stream per (agent, pod) and counts all of them into the Agent's ledger, so an Agent scaled past one replica is metered. `action: alert` never blocks; `pause` and `throttle` block once a budget is spent (the operator also scales a paused Agent to zero).
+
+Cost is the cost omp reports in `usage.cost.total` on the omp route, and the price table everywhere else. The table is the embedded `pricing/models.json`, overlaid with the chart value `proxy.pricing`, which the operator passes to every proxy as `HIVEPLANE_PRICING_JSON`; it is parsed once at startup and an invalid override stops the proxy. With `maxCostPerDay` set, a request for a model the table cannot price on a non-omp route is refused with 429 naming the model, rather than counted as free. ctrl still keys everything by Agent name alone; see [the backlog item](docs/backlog/key-ctrl-budgets-by-namespace-and-agent.md). See [the decision](docs/decisions/2026-12-24-make-agent-budgets-hold.md).
+
 ### Known gaps inherited from upstream
 
 - Nothing writes task history, so `historyConfig` and `recoveryMode` have no effect. See [the backlog item](docs/backlog/write-task-history-to-object-storage.md).

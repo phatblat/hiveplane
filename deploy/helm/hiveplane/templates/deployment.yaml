@@ -50,6 +50,10 @@ spec:
               value: "http://hiveplane-ctrl.{{ .Release.Namespace }}.svc.cluster.local:9090"
             - name: HIVEPLANE_DEFAULT_FAIL_MODE
               value: {{ .Values.ctrl.defaultFailMode | quote }}
+            {{- with .Values.proxy.pricing }}
+            - name: HIVEPLANE_PROXY_PRICING_JSON
+              value: {{ toJson . | quote }}
+            {{- end }}
             {{- if .Values.ctrl.sharedToken }}
             - name: HIVEPLANE_CTRL_SHARED_TOKEN
               valueFrom:

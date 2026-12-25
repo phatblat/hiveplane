@@ -14,10 +14,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - `just omp-format-check`, which checks an omp version against the proxy's reading of the pi-native format.
 - `spec.budget.failMode` on an Agent, the chart value `ctrl.defaultFailMode`, and the operator setting `HIVEPLANE_CTRL_GRPC_ADDRESS`.
 - `just chart-test`, which checks the chart renders the invariants the fork relies on.
+- The chart value `proxy.pricing`, which adds or overrides model prices in every proxy (`HIVEPLANE_PRICING_JSON`).
 
 ### Changed
 
 - The proxy accepts request bodies up to 128 MiB (was 10 MiB) and answers 413 above that.
+- Model prices are refreshed and parsed once at proxy startup. `HIVEPLANE_PRICING_PATH` is replaced by `HIVEPLANE_PRICING_JSON`, and omp's cost comes from omp's own `usage.cost.total`. With `maxCostPerDay` set, a model without a price is refused with 429 instead of counted as free.
 - The operator's tenant Role grants pods `delete`, and admission rejects a `spec.timeout` the operator cannot read (it was ignored).
 
 ### Fixed
@@ -29,3 +31,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - A proxy reconnecting to ctrl after an hour presents a fresh workload token (the file was read once at startup).
 - The `gemini` route checks the model in the URL path against the allowlist. Requests without a `model` in the body failed with 400 before.
 - ctrl's NetworkPolicy admits agent pods from every watched namespace, not only its own.
+- `action: alert` no longer blocks traffic.
+- A restarted proxy no longer resets an Agent's usage, and every replica of an Agent is metered, not only the first.
+- An Agent refused for a spent budget resumes when the window moves, without the proxy reconnecting.

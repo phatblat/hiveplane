@@ -2,6 +2,24 @@ use crate::provider::Provider;
 
 use super::{PriceTable, UsageRecord};
 
+/// Tokens a response used, and the cost the upstream itself reported, if any.
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Only omp reports a cost (`usage.cost.total`); it takes precedence over the price table.
+    pub reported_cost_usd: Option<f64>,
+}
+
+impl TokenUsage {
+    fn from_tokens((input_tokens, output_tokens): (u64, u64)) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            reported_cost_usd: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct UsagePaths {
     input: &'static [&'static str],
@@ -60,9 +78,17 @@ struct PiMessage {
 }
 
 #[derive(serde::Deserialize)]
+struct PiCost {
+    #[serde(default)]
+    total: f64,
+}
+
+#[derive(serde::Deserialize)]
 struct PiUsage {
     input: u64,
     output: u64,
+    #[serde(default)]
+    cost: Option<PiCost>,
     #[serde(rename = "cacheRead", default)]
     cache_read: u64,
     #[serde(rename = "cacheWrite", default)]
@@ -71,8 +97,12 @@ struct PiUsage {
 
 impl PiUsage {
     /// omp reports cached prompt tokens apart from `input`; a token budget counts both.
-    fn tokens(&self) -> (u64, u64) {
-        (self.input + self.cache_read + self.cache_write, self.output)
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input + self.cache_read + self.cache_write,
+            output_tokens: self.output,
+            reported_cost_usd: self.cost.as_ref().map(|cost| cost.total),
+        }
     }
 }
 
@@ -147,14 +177,14 @@ pub fn extract_ollama_usage(body: &[u8]) -> Option<(u64, u64)> {
     extract_ndjson_done_usage(body, OLLAMA_NDJSON_SPEC)
 }
 
-/// Extract (input_tokens, output_tokens) from a non-streaming pi-native response body.
-pub fn extract_pi_usage(body: &[u8]) -> Option<(u64, u64)> {
+/// Extract usage from a non-streaming pi-native response body.
+pub fn extract_pi_usage(body: &[u8]) -> Option<TokenUsage> {
     let response: PiEvent = serde_json::from_slice(body).ok()?;
-    Some(response.message?.usage?.tokens())
+    Some(response.message?.usage?.token_usage())
 }
 
 /// Usage carried by one line of a pi-native stream, when it is a terminal event.
-fn pi_terminal_usage_from_line(line: &[u8]) -> Option<(u64, u64)> {
+fn pi_terminal_usage_from_line(line: &[u8]) -> Option<TokenUsage> {
     let json = sse_data_json(std::str::from_utf8(line).ok()?)?;
     let event: PiEvent = serde_json::from_str(json).ok()?;
     let message = match event.kind.as_deref()? {
@@ -162,7 +192,7 @@ fn pi_terminal_usage_from_line(line: &[u8]) -> Option<(u64, u64)> {
         "error" => event.error?,
         _ => return None,
     };
-    Some(message.usage?.tokens())
+    Some(message.usage?.token_usage())
 }
 
 /// Collects token usage from a streamed response as its chunks pass through.
@@ -174,7 +204,7 @@ fn pi_terminal_usage_from_line(line: &[u8]) -> Option<(u64, u64)> {
 pub struct SseUsageTap {
     provider: Provider,
     buffer: Vec<u8>,
-    pi_usage: Option<(u64, u64)>,
+    pi_usage: Option<TokenUsage>,
 }
 
 impl SseUsageTap {
@@ -202,7 +232,7 @@ impl SseUsageTap {
         }
     }
 
-    pub fn finish(mut self) -> Option<(u64, u64)> {
+    pub fn finish(mut self) -> Option<TokenUsage> {
         if matches!(
             provider_usage_config(&self.provider).sse,
             SseExtractor::PiTerminalEvent
@@ -230,27 +260,50 @@ pub fn extract_usage_non_streaming(
     price_table: &PriceTable,
 ) -> Option<UsageRecord> {
     let config = provider_usage_config(provider);
-    let (input_tokens, output_tokens) = match config.non_streaming {
-        NonStreamingExtractor::JsonPaths(paths) => extract_json_usage(body, paths)?,
-        NonStreamingExtractor::NdjsonDone(spec) => extract_ndjson_done_usage(body, spec)?,
+    let usage = match config.non_streaming {
+        NonStreamingExtractor::JsonPaths(paths) => {
+            TokenUsage::from_tokens(extract_json_usage(body, paths)?)
+        }
+        NonStreamingExtractor::NdjsonDone(spec) => {
+            TokenUsage::from_tokens(extract_ndjson_done_usage(body, spec)?)
+        }
         NonStreamingExtractor::PiMessage => extract_pi_usage(body)?,
     };
 
-    Some(UsageRecord {
-        provider: provider.clone(),
-        model: model.to_string(),
-        input_tokens,
-        output_tokens,
-        cost_usd: price_table.cost_usd(model, input_tokens, output_tokens),
-    })
+    Some(usage_record(provider, model, usage, price_table))
 }
 
-/// Extract (input_tokens, output_tokens) from accumulated SSE chunk bytes.
-pub fn extract_usage_from_sse_chunks(provider: &Provider, chunks: &[u8]) -> Option<(u64, u64)> {
+/// Build a `UsageRecord`. The cost the upstream reported wins over the price table.
+pub fn usage_record(
+    provider: &Provider,
+    model: &str,
+    usage: TokenUsage,
+    price_table: &PriceTable,
+) -> UsageRecord {
+    let cost_usd = usage
+        .reported_cost_usd
+        .unwrap_or_else(|| price_table.cost_usd(model, usage.input_tokens, usage.output_tokens));
+    UsageRecord {
+        provider: provider.clone(),
+        model: model.to_string(),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cost_usd,
+    }
+}
+
+/// Extract usage from accumulated SSE chunk bytes.
+pub fn extract_usage_from_sse_chunks(provider: &Provider, chunks: &[u8]) -> Option<TokenUsage> {
     match provider_usage_config(provider).sse {
-        SseExtractor::LastDataJson(paths) => extract_last_sse_data_json_usage(chunks, paths),
-        SseExtractor::AnthropicEvents(spec) => extract_anthropic_sse_usage(chunks, spec),
-        SseExtractor::NdjsonDone(spec) => extract_ndjson_done_usage(chunks, spec),
+        SseExtractor::LastDataJson(paths) => {
+            extract_last_sse_data_json_usage(chunks, paths).map(TokenUsage::from_tokens)
+        }
+        SseExtractor::AnthropicEvents(spec) => {
+            extract_anthropic_sse_usage(chunks, spec).map(TokenUsage::from_tokens)
+        }
+        SseExtractor::NdjsonDone(spec) => {
+            extract_ndjson_done_usage(chunks, spec).map(TokenUsage::from_tokens)
+        }
         SseExtractor::PiTerminalEvent => chunks
             .split(|byte| *byte == b'\n')
             .filter_map(pi_terminal_usage_from_line)

@@ -40,3 +40,7 @@ Every later budget feature depends on the stream connecting, so the connection a
 - **Derive the gRPC URL from the HTTP URL. Rejected.** It hides which port is meant and breaks when either port changes.
 - **A chart-only fail mode. Rejected.** One Agent may be safety-critical while the rest tolerate an outage.
 - **A single pull request for the connection and the accounting. Rejected.** The connection is safe to land alone and the accounting is a large review.
+
+## Errata
+
+- 2026-12-24: Extended by [2026-12-24-make-agent-budgets-hold](./2026-12-24-make-agent-budgets-hold.md). The decision is unchanged.

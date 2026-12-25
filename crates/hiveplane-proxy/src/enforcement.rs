@@ -4,11 +4,42 @@ use axum::{
 };
 
 use crate::ctrl_stream_client::{CachedEnforcementState, GRACE_SECS};
+use crate::metering::PriceTable;
+use crate::provider::Provider;
 
 /// Check enforcement state and return an HTTP rejection response, or None to allow.
 pub fn check_and_respond(state: &CachedEnforcementState, model: &str) -> Option<Response<Body>> {
     let reason = state.check_allowed(model, GRACE_SECS)?;
     Some(enforcement_rejection_response(&reason))
+}
+
+/// With a cost budget set, refuse a model the price table cannot price: its cost would be
+/// counted as zero and the budget would never run out. omp reports its own cost, so its
+/// route is exempt.
+pub fn refuse_unpriced(
+    state: &CachedEnforcementState,
+    provider: &Provider,
+    model: &str,
+    prices: &PriceTable,
+) -> Option<Response<Body>> {
+    if !state.ctrl_connected
+        && state
+            .disconnected_since
+            .is_none_or(|since| since.elapsed().as_secs() >= GRACE_SECS)
+        && state.fail_mode != "closed"
+    {
+        return None;
+    }
+    if state.cost_limited
+        && *provider != Provider::OmpGateway
+        && model != "unknown"
+        && !prices.has_model(model)
+    {
+        return Some(enforcement_rejection_response(&format!(
+            "model has no price: {model}"
+        )));
+    }
+    None
 }
 
 fn enforcement_rejection_response(reason: &str) -> Response<Body> {
@@ -94,5 +125,18 @@ mod tests {
         };
         let resp = check_and_respond(&state, "gpt-4o").expect("should reject");
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn refuse_unpriced_lifts_in_fail_open_after_grace() {
+        let state = CachedEnforcementState {
+            ctrl_connected: false,
+            disconnected_since: Some(Instant::now() - std::time::Duration::from_secs(60)),
+            fail_mode: "open".into(),
+            cost_limited: true,
+            ..Default::default()
+        };
+        let prices = PriceTable::embedded();
+        assert!(refuse_unpriced(&state, &Provider::OpenAI, "unpriced-model", &prices).is_none());
     }
 }

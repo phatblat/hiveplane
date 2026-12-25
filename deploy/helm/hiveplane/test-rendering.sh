@@ -80,4 +80,15 @@ POLICY_AGENT_PORT=$(echo "$NP" | grep -E '^\s+port:' | tail -1 | grep -oE '[0-9]
 [ "$POLICY_AGENT_PORT" = "$SERVICE_PORT" ] \
   || fail "ctrl NetworkPolicy admits agents on port $POLICY_AGENT_PORT != ctrl Service grpc port $SERVICE_PORT"
 
+echo "--- proxy.pricing reaches the operator as HIVEPLANE_PROXY_PRICING_JSON"
+helm template hp . \
+  --set proxy.pricing.m1.input_per_million=1 --set proxy.pricing.m1.output_per_million=2 \
+  --show-only templates/deployment.yaml \
+  | grep -A1 "name: HIVEPLANE_PROXY_PRICING_JSON" | grep -q 'm1' \
+  || fail "expected HIVEPLANE_PROXY_PRICING_JSON to carry the model m1"
+DEFAULT_DEP=$(helm template hp . --show-only templates/deployment.yaml)
+if echo "$DEFAULT_DEP" | grep -q HIVEPLANE_PROXY_PRICING_JSON; then
+  fail "HIVEPLANE_PROXY_PRICING_JSON must be absent when proxy.pricing is empty"
+fi
+
 echo "all chart assertions passed"

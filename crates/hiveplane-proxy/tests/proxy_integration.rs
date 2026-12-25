@@ -19,6 +19,7 @@ use hiveplane_grpc::agent_stream_v1::MeteringEvent;
 use hiveplane_proxy::{
     config::Config,
     ctrl_stream_client::CachedEnforcementState,
+    metering::PriceTable,
     metrics_server::ProxyMetrics,
     recovery::{RecoveryContext, RecoveryMessage, RecoveryMode},
     router::{AppState, build_router},
@@ -53,6 +54,7 @@ async fn build_app_state(config: Config, enforcement: CachedEnforcementState) ->
         enforcement: enforcement_rx,
         metering_event_tx,
         task_runtime: Arc::new(TaskRuntime::from_config(config).unwrap()),
+        price_table: Arc::new(PriceTable::embedded()),
     })
 }
 
@@ -104,6 +106,7 @@ async fn spawn_proxy_with_runtime(
         enforcement: enforcement_rx,
         metering_event_tx,
         task_runtime,
+        price_table: Arc::new(PriceTable::embedded()),
     });
     let app = build_router(Arc::clone(&state));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1364,4 +1367,110 @@ async fn test_oversized_request_is_refused_with_413_before_the_body_is_read() {
     );
     assert!(response.contains("128 MiB"));
     assert!(gateway.received_requests().await.unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Cost budgets
+// ---------------------------------------------------------------------------
+
+fn cost_limited_enforcement() -> CachedEnforcementState {
+    CachedEnforcementState {
+        cost_limited: true,
+        ..allow_all_enforcement()
+    }
+}
+
+/// With a cost budget set, a model the price table cannot price is refused.
+#[tokio::test]
+async fn cost_budget_refuses_an_unpriced_model() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, cost_limited_enforcement()).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"mystery-model","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 429);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("model has no price: mystery-model"), "{body}");
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn cost_budget_allows_a_priced_model() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"choices":[]}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, cost_limited_enforcement()).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    mock.verify().await;
+}
+
+/// omp prices its own models, so the cost it reports is metered, not the table's.
+#[tokio::test]
+async fn omp_route_meters_the_cost_omp_reports() {
+    let gateway = MockServer::start().await;
+    let stream = PI_STREAM.replacen(
+        r#""cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock","duration""#,
+        r#""cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.5}},"stopReason":"stop","timestamp":1797951213542,"responseId":"chatcmpl-mock","duration""#,
+        usize::MAX,
+    );
+    assert!(stream.contains(r#""total":0.5"#), "fixture did not change");
+    Mock::given(method("POST"))
+        .and(path("/v1/pi/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+        .mount(&gateway)
+        .await;
+    let (base, _handle) =
+        spawn_proxy_with_enforcement(omp_config(&gateway), cost_limited_enforcement()).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("Content-Type", "application/json")
+        .body(PI_REQUEST)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+
+    let metrics = metrics_text(&base).await;
+    assert!(
+        metrics.contains(
+            r#"hiveplane_proxy_cost_usd_total{provider="OmpGateway",model="mock/mock-model"} 500000"#
+        ),
+        "the cost omp reports must be metered, got: {metrics}"
+    );
 }

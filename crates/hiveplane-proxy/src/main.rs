@@ -6,6 +6,7 @@ use tracing_subscriber::EnvFilter;
 use hiveplane_proxy::{
     config::Config,
     ctrl_stream_client::{self, CachedEnforcementState},
+    metering::PriceTable,
     metrics_server::ProxyMetrics,
     router::{AppState, build_router},
     task_runtime::TaskRuntime,
@@ -37,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
         enforcement: enforcement_rx,
         metering_event_tx,
         task_runtime: Arc::clone(&task_runtime),
+        price_table: Arc::new(PriceTable::from_env()?),
     });
 
     let app = build_router(Arc::clone(&app_state));
@@ -48,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
                 ctrl_address.clone(),
                 agent_name.clone(),
                 namespace.clone(),
+                config.hostname.clone().unwrap_or_default(),
                 task_id,
                 config.ctrl_shared_token.clone(),
                 config.ctrl_workload_token_path.clone(),

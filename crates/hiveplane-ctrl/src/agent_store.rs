@@ -9,6 +9,8 @@ pub struct AgentConfig {
     pub allowed_models: Vec<String>,
     pub safety_mode: String,
     pub fail_mode: String,
+    /// Whether a spent budget blocks traffic; `false` for `action: alert`.
+    pub budget_blocks: bool,
 }
 
 impl Default for AgentConfig {
@@ -19,6 +21,7 @@ impl Default for AgentConfig {
             allowed_models: vec![],
             safety_mode: "monitor".into(),
             fail_mode: "open".into(),
+            budget_blocks: true,
         }
     }
 }
