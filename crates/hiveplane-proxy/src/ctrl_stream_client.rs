@@ -107,8 +107,12 @@ impl UsageAccumulator {
                 .max(0),
             cost_microdollars: event.cost_microdollars.max(0),
         };
-        self.token_events.push_back(sample.clone());
-        self.cost_events.push_back(sample);
+        if sample.tokens > 0 {
+            self.token_events.push_back(sample.clone());
+        }
+        if sample.cost_microdollars > 0 {
+            self.cost_events.push_back(sample);
+        }
         self.prune(event.timestamp_ms);
     }
 
@@ -586,6 +590,31 @@ mod tests {
         assert_eq!(snapshot.snapshot_timestamp_ms, 5_000);
         assert_eq!(snapshot.oldest_token_timestamp_ms, 0);
         assert_eq!(snapshot.oldest_cost_timestamp_ms, 0);
+    }
+
+    #[test]
+    fn usage_accumulator_ignores_zero_cost_or_zero_token_events_for_oldest_timestamps() {
+        let mut accumulator = UsageAccumulator::default();
+        accumulator.record_event(MeteringEvent {
+            model: "ollama/llama3".into(),
+            prompt_tokens: 50,
+            output_tokens: 10,
+            cost_microdollars: 0,
+            timestamp_ms: 1_000,
+        });
+        accumulator.record_event(MeteringEvent {
+            model: "gpt-4o".into(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+            cost_microdollars: 500,
+            timestamp_ms: 5_000,
+        });
+
+        let snapshot = accumulator.snapshot(10_000);
+        assert_eq!(snapshot.total_tokens_this_hour, 60);
+        assert_eq!(snapshot.total_cost_microdollars_today, 500);
+        assert_eq!(snapshot.oldest_token_timestamp_ms, 1_000);
+        assert_eq!(snapshot.oldest_cost_timestamp_ms, 5_000);
     }
 
     #[test]

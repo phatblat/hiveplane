@@ -41,3 +41,11 @@ Partitioning each Agent's rolling windows by `pod_name` inside `AgentBudget` (pl
 
 - **Sum snapshots directly into one aggregate window on every reconnect. Rejected.** A single replica reconnecting twice would double-count its own usage.
 - **Replay individual `MeteringEvent`s instead of `UsageSnapshot`. Not chosen.** Requires unbounded or capped event buffering and protocol redesign; per-pod windows with oldest-event age solve both multi-replica summing and boundary extension with a minimal proto addition.
+
+## References
+
+- [2026-12-24-make-agent-budgets-hold](./2026-12-24-make-agent-budgets-hold.md) — parent decision introducing snapshot raising and per-pod streams.
+
+## Errata
+
+- 2026-12-24: To prevent double-counting when `ctrl` restores a checkpoint aggregate before surviving pods reconnect, `AgentBudget::ingest_snapshot_for_pod` deducts each pod's newly ingested snapshot delta from `checkpoint_baseline` (saturating at zero). Rolling windows store expiration instants (`now + (window - age)`) rather than creation instants so age preservation works regardless of node uptime, and `UsageAccumulator` records only positive token/cost samples into each respective deque. The decision is unchanged.

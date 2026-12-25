@@ -1176,4 +1176,45 @@ mod tests {
         assert!(!build_enforcement_state(&alert_only, 1, 1).cost_limited);
         assert!(!build_enforcement_state(&AgentConfig::default(), 1, 1).cost_limited);
     }
+
+    #[test]
+    fn snapshot_age_handles_missing_negative_and_skewed_timestamps() {
+        assert_eq!(snapshot_age(10_000, 7_500), Duration::from_millis(2_500));
+        assert_eq!(snapshot_age(10_000, 0), Duration::ZERO);
+        assert_eq!(snapshot_age(0, 5_000), Duration::ZERO);
+        assert_eq!(snapshot_age(-100, -200), Duration::ZERO);
+        assert_eq!(snapshot_age(5_000, 9_000), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn expired_usage_snapshot_over_grpc_is_discarded() {
+        let (mut client, _store, ledger) = spawn_test_server().await;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(handshake_message("agent-expired", "pod-1"))
+            .await
+            .unwrap();
+        let mut stream = client
+            .stream(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let _ = next_state(&mut stream, Duration::from_secs(2)).await;
+
+        let now_ms = 100_000_000i64;
+        tx.send(SidecarMessage {
+            payload: Some(SP::Snapshot(UsageSnapshot {
+                total_tokens_this_hour: 500,
+                total_cost_microdollars_today: 10_000,
+                snapshot_timestamp_ms: now_ms,
+                oldest_token_timestamp_ms: now_ms - 3_600_000,
+                oldest_cost_timestamp_ms: now_ms - 86_400_000,
+            })),
+        })
+        .await
+        .unwrap();
+        let _ = next_state(&mut stream, Duration::from_secs(2)).await;
+
+        assert_eq!(ledger.snapshot("agent-expired").await, (0, 0));
+        drop(tx);
+    }
 }
