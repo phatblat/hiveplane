@@ -12,7 +12,8 @@ pub use agent_stream::v1 as agent_stream_v1;
 mod agent_stream_tests {
     use super::agent_stream_v1::{
         CtrlMessage, EnforcementState, Handshake, MeteringEvent, SafetyConfig, SidecarMessage,
-        ctrl_message::Payload as CtrlPayload, sidecar_message::Payload as SidecarPayload,
+        UsageSnapshot, ctrl_message::Payload as CtrlPayload,
+        sidecar_message::Payload as SidecarPayload,
     };
     use prost::Message;
 
@@ -43,6 +44,19 @@ mod agent_stream_tests {
                 output_tokens: 50,
                 cost_microdollars: 3_000,
                 timestamp_ms: 1_700_000_000_000,
+            })),
+        });
+    }
+
+    #[test]
+    fn usage_snapshot_roundtrip() {
+        roundtrip(&SidecarMessage {
+            payload: Some(SidecarPayload::Snapshot(UsageSnapshot {
+                total_tokens_this_hour: 1_500,
+                total_cost_microdollars_today: 42_000,
+                snapshot_timestamp_ms: 1_700_000_005_000,
+                oldest_token_timestamp_ms: 1_700_000_001_000,
+                oldest_cost_timestamp_ms: 1_699_990_000_000,
             })),
         });
     }

@@ -165,6 +165,7 @@ async fn handle_stream(
     state_refresh_interval: Duration,
 ) {
     let mut agent_id: Option<String> = None;
+    let mut pod_name: String = String::new();
     let mut active_stream_lease: Option<ActiveAgentStreamLease> = None;
     let mut config_rx: Option<broadcast::Receiver<Arc<AgentConfig>>> = None;
     let mut refresh = tokio::time::interval(state_refresh_interval);
@@ -245,6 +246,7 @@ async fn handle_stream(
                     break;
                 };
                 agent_id = Some(h.agent_id.clone());
+                pod_name = h.pod_name.clone();
                 active_stream_lease = Some(lease);
                 config_rx = Some(store.subscribe(&h.agent_id).await);
 
@@ -263,7 +265,12 @@ async fn handle_stream(
                 };
                 let tokens = (event.prompt_tokens + event.output_tokens) as u64;
                 ledger
-                    .record(&id, tokens, event.cost_microdollars.max(0) as u64)
+                    .record_for_pod(
+                        &id,
+                        &pod_name,
+                        tokens,
+                        event.cost_microdollars.max(0) as u64,
+                    )
                     .await;
 
                 let cfg = store
@@ -291,7 +298,17 @@ async fn handle_stream(
                 };
                 let tokens = snapshot.total_tokens_this_hour.max(0) as u64;
                 let cost = snapshot.total_cost_microdollars_today.max(0) as u64;
-                ledger.ingest_snapshot(&id, tokens, cost).await;
+                let token_age = snapshot_age(
+                    snapshot.snapshot_timestamp_ms,
+                    snapshot.oldest_token_timestamp_ms,
+                );
+                let cost_age = snapshot_age(
+                    snapshot.snapshot_timestamp_ms,
+                    snapshot.oldest_cost_timestamp_ms,
+                );
+                ledger
+                    .ingest_snapshot_for_pod(&id, &pod_name, tokens, cost, token_age, cost_age)
+                    .await;
 
                 let cfg = store
                     .get(&id)
@@ -309,6 +326,14 @@ async fn handle_stream(
         tracing::info!(agent_id = %id, "ctrl: stream closed");
     }
     drop(active_stream_lease);
+}
+
+fn snapshot_age(snapshot_ms: i64, oldest_ms: i64) -> Duration {
+    if snapshot_ms > 0 && oldest_ms > 0 && snapshot_ms >= oldest_ms {
+        Duration::from_millis((snapshot_ms - oldest_ms) as u64)
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// Wait for the next config broadcast for this stream's agent. Pends forever
@@ -844,6 +869,8 @@ mod tests {
                 total_tokens_this_hour: 1200,
                 total_cost_microdollars_today: 0,
                 snapshot_timestamp_ms: 0,
+                oldest_token_timestamp_ms: 0,
+                oldest_cost_timestamp_ms: 0,
             })),
         })
         .await
@@ -901,6 +928,8 @@ mod tests {
                 total_tokens_this_hour: 0,
                 total_cost_microdollars_today: -2_000_000,
                 snapshot_timestamp_ms: 0,
+                oldest_token_timestamp_ms: 0,
+                oldest_cost_timestamp_ms: 0,
             })),
         })
         .await
@@ -990,6 +1019,51 @@ mod tests {
         next_state(&mut s2, Duration::from_secs(2)).await;
 
         assert_eq!(ledger.snapshot("agent").await.0, 20);
+    }
+
+    #[tokio::test]
+    async fn two_pods_sending_usage_snapshots_sum_in_ledger() {
+        let (mut client, _store, ledger) = spawn_test_server().await;
+
+        let (tx1, rx1) = tokio::sync::mpsc::channel(8);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(8);
+        tx1.send(handshake_message("agent-snap", "pod-1"))
+            .await
+            .unwrap();
+        tx2.send(handshake_message("agent-snap", "pod-2"))
+            .await
+            .unwrap();
+
+        let mut s1 = client
+            .stream(ReceiverStream::new(rx1))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut s2 = client
+            .stream(ReceiverStream::new(rx2))
+            .await
+            .unwrap()
+            .into_inner();
+        next_state(&mut s1, Duration::from_secs(2)).await;
+        next_state(&mut s2, Duration::from_secs(2)).await;
+
+        let snapshot = |tokens| SidecarMessage {
+            payload: Some(SP::Snapshot(UsageSnapshot {
+                total_tokens_this_hour: tokens,
+                total_cost_microdollars_today: 0,
+                snapshot_timestamp_ms: 10_000,
+                oldest_token_timestamp_ms: 9_000,
+                oldest_cost_timestamp_ms: 0,
+            })),
+        };
+        tx1.send(snapshot(100)).await.unwrap();
+        tx2.send(snapshot(100)).await.unwrap();
+        next_state(&mut s1, Duration::from_secs(2)).await;
+        next_state(&mut s2, Duration::from_secs(2)).await;
+
+        assert_eq!(ledger.snapshot("agent-snap").await.0, 200);
+        drop(tx1);
+        drop(tx2);
     }
 
     #[tokio::test]
