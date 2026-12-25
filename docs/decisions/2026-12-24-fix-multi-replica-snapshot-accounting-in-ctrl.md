@@ -12,7 +12,7 @@ Three edge cases remain in how multi-replica proxies identify themselves and rec
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
