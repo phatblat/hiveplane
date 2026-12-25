@@ -13,6 +13,8 @@ pub struct BudgetCheckpointEntry {
 }
 
 struct Window {
+    /// `(expires_at, amount)` pairs so pruning and age-preserving raises never depend on
+    /// `Instant::checked_sub` against host uptime.
     events: Vec<(Instant, u64)>,
     window: Duration,
 }
@@ -26,40 +28,81 @@ impl Window {
     }
 
     fn add(&mut self, amount: u64) {
-        self.prune();
-        self.events.push((Instant::now(), amount));
+        let now = Instant::now();
+        self.prune_at(now);
+        if amount > 0 {
+            self.events.push((now + self.window, amount));
+        }
     }
 
     fn replace(&mut self, amount: u64) {
         self.events.clear();
-        self.events.push((Instant::now(), amount));
-    }
-
-    /// Raise the window total to at least `amount`; never lowers it.
-    fn raise_to(&mut self, amount: u64) {
-        let current = self.total();
-        if amount > current {
-            self.events.push((Instant::now(), amount - current));
+        if amount > 0 {
+            self.events.push((Instant::now() + self.window, amount));
         }
     }
 
+    /// Raise the window total to at least `amount`, backdating expiry by `age`.
+    /// Returns the delta added to this window.
+    fn raise_to_with_age(&mut self, amount: u64, age: Duration) -> u64 {
+        self.raise_to_at(amount, Instant::now(), age)
+    }
+
+    fn raise_to_at(&mut self, amount: u64, now: Instant, age: Duration) -> u64 {
+        let current = self.total_at(now);
+        if amount <= current || age >= self.window {
+            return 0;
+        }
+        let delta = amount - current;
+        let remaining = self.window - age;
+        self.events.push((now + remaining, delta));
+        delta
+    }
+
+    /// Deduct up to `amount` from existing events (oldest first), saturating at zero.
+    fn deduct(&mut self, mut amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        self.prune_at(Instant::now());
+        let mut kept = Vec::with_capacity(self.events.len());
+        for (expires_at, value) in self.events.drain(..) {
+            if amount == 0 {
+                kept.push((expires_at, value));
+            } else if value <= amount {
+                amount -= value;
+            } else {
+                kept.push((expires_at, value - amount));
+                amount = 0;
+            }
+        }
+        self.events = kept;
+    }
+
     fn total(&mut self) -> u64 {
-        self.prune();
+        self.total_at(Instant::now())
+    }
+
+    fn total_at(&mut self, now: Instant) -> u64 {
+        self.prune_at(now);
         self.events.iter().map(|(_, v)| v).sum()
     }
 
-    fn prune(&mut self) {
-        let cutoff = Instant::now() - self.window;
-        self.events.retain(|(t, _)| *t >= cutoff);
+    fn prune_at(&mut self, now: Instant) {
+        self.events.retain(|(expires_at, _)| *expires_at > now);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events.is_empty()
     }
 }
 
-struct AgentBudget {
+struct PodBudget {
     tokens_window: Window,
     cost_window: Window,
 }
 
-impl AgentBudget {
+impl PodBudget {
     fn new() -> Self {
         Self {
             tokens_window: Window::new(Duration::from_secs(3600)),
@@ -72,14 +115,28 @@ impl AgentBudget {
         self.cost_window.add(cost_microdollars);
     }
 
-    fn replace_snapshot(&mut self, tokens: u64, cost_microdollars: u64) {
+    fn replace(&mut self, tokens: u64, cost_microdollars: u64) {
         self.tokens_window.replace(tokens);
         self.cost_window.replace(cost_microdollars);
     }
 
-    fn raise_to(&mut self, tokens: u64, cost_microdollars: u64) {
-        self.tokens_window.raise_to(tokens);
-        self.cost_window.raise_to(cost_microdollars);
+    fn raise_to_with_age(
+        &mut self,
+        tokens: u64,
+        cost_microdollars: u64,
+        token_age: Duration,
+        cost_age: Duration,
+    ) -> (u64, u64) {
+        let delta_tokens = self.tokens_window.raise_to_with_age(tokens, token_age);
+        let delta_cost = self
+            .cost_window
+            .raise_to_with_age(cost_microdollars, cost_age);
+        (delta_tokens, delta_cost)
+    }
+
+    fn deduct(&mut self, tokens: u64, cost_microdollars: u64) {
+        self.tokens_window.deduct(tokens);
+        self.cost_window.deduct(cost_microdollars);
     }
 
     fn tokens_this_hour(&mut self) -> u64 {
@@ -88,6 +145,82 @@ impl AgentBudget {
 
     fn cost_today_microdollars(&mut self) -> u64 {
         self.cost_window.total()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tokens_window.is_empty() && self.cost_window.is_empty()
+    }
+}
+
+struct AgentBudget {
+    checkpoint_baseline: PodBudget,
+    pod_windows: HashMap<String, PodBudget>,
+}
+
+impl AgentBudget {
+    fn new() -> Self {
+        Self {
+            checkpoint_baseline: PodBudget::new(),
+            pod_windows: HashMap::new(),
+        }
+    }
+
+    fn record_for_pod(&mut self, pod_name: &str, tokens: u64, cost_microdollars: u64) {
+        let pod = self
+            .pod_windows
+            .entry(pod_name.to_string())
+            .or_insert_with(PodBudget::new);
+        pod.record(tokens, cost_microdollars);
+        if pod.is_empty() {
+            self.pod_windows.remove(pod_name);
+        }
+    }
+
+    fn ingest_snapshot_for_pod(
+        &mut self,
+        pod_name: &str,
+        tokens: u64,
+        cost_microdollars: u64,
+        token_age: Duration,
+        cost_age: Duration,
+    ) {
+        let pod = self
+            .pod_windows
+            .entry(pod_name.to_string())
+            .or_insert_with(PodBudget::new);
+        let (delta_tokens, delta_cost) =
+            pod.raise_to_with_age(tokens, cost_microdollars, token_age, cost_age);
+        if pod.is_empty() {
+            self.pod_windows.remove(pod_name);
+        }
+        // Reconcile against any restored checkpoint aggregate so reconnecting pods
+        // do not double-count usage that was already captured in `checkpoint_baseline`.
+        self.checkpoint_baseline.deduct(delta_tokens, delta_cost);
+    }
+
+    fn replace_checkpoint(&mut self, tokens: u64, cost_microdollars: u64) {
+        self.pod_windows.clear();
+        self.checkpoint_baseline.replace(tokens, cost_microdollars);
+    }
+
+    fn tokens_this_hour(&mut self) -> u64 {
+        let mut total = self.checkpoint_baseline.tokens_this_hour();
+        self.pod_windows.retain(|_, pod| {
+            total = total.saturating_add(pod.tokens_this_hour());
+            let _ = pod.cost_today_microdollars();
+            !pod.is_empty()
+        });
+        total
+    }
+
+    fn cost_today_microdollars(&mut self) -> u64 {
+        let mut total = self.checkpoint_baseline.cost_today_microdollars();
+        self.pod_windows.retain(|_, pod| {
+            total = total.saturating_add(pod.cost_today_microdollars());
+            let _ = pod.tokens_this_hour();
+            !pod.is_empty()
+        });
+        total
     }
 }
 
@@ -104,11 +237,24 @@ impl BudgetLedger {
 
     /// Record a metering event. Returns (tokens_this_hour, cost_today_microdollars) after recording.
     pub async fn record(&self, agent_id: &str, tokens: u64, cost_microdollars: u64) -> (u64, u64) {
+        self.record_for_pod(agent_id, "", tokens, cost_microdollars)
+            .await
+    }
+
+    /// Record a metering event attributed to `pod_name`.
+    /// Returns (tokens_this_hour, cost_today_microdollars) after recording.
+    pub async fn record_for_pod(
+        &self,
+        agent_id: &str,
+        pod_name: &str,
+        tokens: u64,
+        cost_microdollars: u64,
+    ) -> (u64, u64) {
         let mut g = self.inner.write().await;
         let entry = g
             .entry(agent_id.to_string())
             .or_insert_with(AgentBudget::new);
-        entry.record(tokens, cost_microdollars);
+        entry.record_for_pod(pod_name, tokens, cost_microdollars);
         (entry.tokens_this_hour(), entry.cost_today_microdollars())
     }
 
@@ -119,11 +265,33 @@ impl BudgetLedger {
         tokens: u64,
         cost_microdollars: u64,
     ) -> (u64, u64) {
+        self.ingest_snapshot_for_pod(
+            agent_id,
+            "",
+            tokens,
+            cost_microdollars,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Raise a pod's totals to at least a sidecar snapshot, preserving window age;
+    /// never lowers any pod's totals.
+    pub async fn ingest_snapshot_for_pod(
+        &self,
+        agent_id: &str,
+        pod_name: &str,
+        tokens: u64,
+        cost_microdollars: u64,
+        token_age: Duration,
+        cost_age: Duration,
+    ) -> (u64, u64) {
         let mut g = self.inner.write().await;
         let entry = g
             .entry(agent_id.to_string())
             .or_insert_with(AgentBudget::new);
-        entry.raise_to(tokens, cost_microdollars);
+        entry.ingest_snapshot_for_pod(pod_name, tokens, cost_microdollars, token_age, cost_age);
         (entry.tokens_this_hour(), entry.cost_today_microdollars())
     }
 
@@ -157,7 +325,7 @@ impl BudgetLedger {
         g.clear();
         for entry in entries {
             let mut budget = AgentBudget::new();
-            budget.replace_snapshot(entry.tokens_this_hour, entry.cost_microdollars_today);
+            budget.replace_checkpoint(entry.tokens_this_hour, entry.cost_microdollars_today);
             g.insert(entry.agent_id, budget);
         }
     }
@@ -295,5 +463,147 @@ mod tests {
 
         assert_eq!(restored.snapshot("agent-a").await, (100, 25_000));
         assert_eq!(restored.snapshot("agent-b").await, (200, 75_000));
+    }
+
+    #[tokio::test]
+    async fn multi_replica_snapshots_sum_across_pods() {
+        let ledger = BudgetLedger::new();
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-multi",
+                "pod-a",
+                100,
+                5_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-multi",
+                "pod-b",
+                100,
+                7_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+
+        assert_eq!(ledger.snapshot("agent-multi").await, (200, 12_000));
+    }
+
+    #[tokio::test]
+    async fn restarted_replica_zero_snapshot_preserves_other_pod_usage() {
+        let ledger = BudgetLedger::new();
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-multi",
+                "pod-b",
+                100,
+                5_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+        ledger
+            .ingest_snapshot_for_pod("agent-multi", "pod-a", 0, 0, Duration::ZERO, Duration::ZERO)
+            .await;
+
+        assert_eq!(ledger.snapshot("agent-multi").await, (100, 5_000));
+    }
+
+    #[tokio::test]
+    async fn same_replica_reconnecting_twice_does_not_double_count() {
+        let ledger = BudgetLedger::new();
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-multi",
+                "pod-a",
+                100,
+                5_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-multi",
+                "pod-a",
+                100,
+                5_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+
+        assert_eq!(ledger.snapshot("agent-multi").await, (100, 5_000));
+    }
+
+    #[test]
+    fn raise_to_at_preserves_window_age_and_ignores_expired_deltas() {
+        let mut window = Window::new(Duration::from_secs(3600));
+        let now = Instant::now();
+
+        assert_eq!(window.raise_to_at(100, now, Duration::from_secs(3590)), 100);
+        assert_eq!(window.total_at(now), 100);
+        assert_eq!(window.total_at(now + Duration::from_secs(9)), 100);
+        assert_eq!(window.total_at(now + Duration::from_secs(10)), 0);
+
+        assert_eq!(window.raise_to_at(50, now, Duration::from_secs(3600)), 0);
+        assert_eq!(window.total_at(now), 0);
+
+        assert_eq!(window.raise_to_at(50, now, Duration::from_secs(3601)), 0);
+        assert_eq!(window.total_at(now), 0);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_restore_plus_reconnecting_replicas_does_not_double_count() {
+        let ledger = BudgetLedger::new();
+        ledger
+            .restore_checkpoint(vec![BudgetCheckpointEntry {
+                agent_id: "agent-cp".to_string(),
+                tokens_this_hour: 200,
+                cost_microdollars_today: 12_000,
+            }])
+            .await;
+
+        // Pod A reconnects with its 100 tokens + 30 spent while ctrl was restarting.
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-cp",
+                "pod-a",
+                130,
+                6_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+        assert_eq!(ledger.snapshot("agent-cp").await, (200, 12_000));
+
+        // Pod B reconnects with its 100 tokens; total reflects the 30 new tokens without doubling.
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-cp",
+                "pod-b",
+                100,
+                7_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+        assert_eq!(ledger.snapshot("agent-cp").await, (230, 13_000));
+
+        // Re-sending the same snapshot is idempotent.
+        ledger
+            .ingest_snapshot_for_pod(
+                "agent-cp",
+                "pod-a",
+                130,
+                6_000,
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .await;
+        assert_eq!(ledger.snapshot("agent-cp").await, (230, 13_000));
     }
 }

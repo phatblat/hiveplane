@@ -678,3 +678,21 @@ fn operator_default_fail_mode_reaches_ctrl_and_proxy() {
         var.name == "HIVEPLANE_FAIL_MODE" && var.value.as_deref() == Some("closed")
     }));
 }
+
+#[test]
+fn build_deployment_injects_pod_name_downward_api_into_proxy_env() {
+    let agent = make_agent("pod-name-agent");
+    let env = proxy_env_of(&agent);
+
+    let pod_name_env = env
+        .iter()
+        .find(|var| var.name == "HIVEPLANE_POD_NAME")
+        .expect("proxy env should include HIVEPLANE_POD_NAME");
+    assert!(pod_name_env.value.is_none());
+    let field_ref = pod_name_env
+        .value_from
+        .as_ref()
+        .and_then(|source| source.field_ref.as_ref())
+        .expect("HIVEPLANE_POD_NAME should come from Downward API fieldRef");
+    assert_eq!(field_ref.field_path, "metadata.name");
+}

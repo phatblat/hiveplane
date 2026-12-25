@@ -32,6 +32,8 @@ message UsageSnapshot {
   int64  total_tokens_this_hour = 1;
   int64  total_cost_microdollars_today = 2;
   int64  snapshot_timestamp_ms  = 3;
+  int64  oldest_token_timestamp_ms = 4;
+  int64  oldest_cost_timestamp_ms  = 5;
 }
 
 message CtrlMessage {

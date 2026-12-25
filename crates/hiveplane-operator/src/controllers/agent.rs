@@ -9,10 +9,10 @@ use hiveplane_core::types::agent::{
 use hiveplane_core::types::task::{AgentTask, TaskPhase};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec};
 use k8s_openapi::api::core::v1::{
-    Container, ContainerPort, EnvVar, EnvVarSource, PodSecurityContext, PodSpec, PodTemplateSpec,
-    Probe, ProjectedVolumeSource, ResourceRequirements, SecretKeySelector, SecretVolumeSource,
-    SecurityContext, ServiceAccount, ServiceAccountTokenProjection, TCPSocketAction, Volume,
-    VolumeMount, VolumeProjection,
+    Container, ContainerPort, EnvVar, EnvVarSource, ObjectFieldSelector, PodSecurityContext,
+    PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource, ResourceRequirements,
+    SecretKeySelector, SecretVolumeSource, SecurityContext, ServiceAccount,
+    ServiceAccountTokenProjection, TCPSocketAction, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
@@ -747,6 +747,17 @@ fn build_proxy_env(
         EnvVar {
             name: "HIVEPLANE_NAMESPACE".into(),
             value: Some(namespace.to_string()),
+            ..Default::default()
+        },
+        EnvVar {
+            name: "HIVEPLANE_POD_NAME".into(),
+            value_from: Some(EnvVarSource {
+                field_ref: Some(ObjectFieldSelector {
+                    field_path: "metadata.name".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         EnvVar {
