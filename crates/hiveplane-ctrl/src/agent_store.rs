@@ -64,7 +64,8 @@ pub enum CtrlBudgetAction {
     Throttle,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AgentConfig {
     pub max_tokens_per_hour: Option<u64>,
     pub max_cost_per_day_microdollars: Option<u64>,
@@ -103,6 +104,15 @@ impl Default for AgentConfig {
             throttle_requests_per_minute: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConfigCheckpointEntry {
+    pub namespace: String,
+    pub agent_id: String,
+    #[serde(flatten)]
+    pub config: AgentConfig,
 }
 
 struct Inner {
@@ -148,6 +158,47 @@ impl AgentStore {
             .entry(key.clone())
             .or_insert_with(|| broadcast::channel(8).0);
         tx.subscribe()
+    }
+
+    /// Export all stored agent configs for durable checkpointing, sorted deterministically
+    /// by `(namespace, agent_id)`.
+    pub async fn export_checkpoint(&self) -> Vec<AgentConfigCheckpointEntry> {
+        let g = self.inner.read().await;
+        let mut entries: Vec<AgentConfigCheckpointEntry> = g
+            .configs
+            .iter()
+            .map(|(key, cfg)| AgentConfigCheckpointEntry {
+                namespace: key.namespace.clone(),
+                agent_id: key.agent_id.clone(),
+                config: (**cfg).clone(),
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            (&left.namespace, &left.agent_id).cmp(&(&right.namespace, &right.agent_id))
+        });
+        entries
+    }
+
+    /// Replace stored agent configs from a durable checkpoint, skipping malformed keys
+    /// and notifying any active subscribers for restored keys.
+    pub async fn restore_checkpoint(&self, entries: Vec<AgentConfigCheckpointEntry>) {
+        let mut g = self.inner.write().await;
+        g.configs.clear();
+        for entry in entries {
+            let Ok(key) = AgentKey::try_new(&entry.namespace, &entry.agent_id) else {
+                tracing::warn!(
+                    namespace = %entry.namespace,
+                    agent_id = %entry.agent_id,
+                    "ctrl: skipping malformed agent config checkpoint entry"
+                );
+                continue;
+            };
+            let cfg = Arc::new(entry.config);
+            g.configs.insert(key.clone(), Arc::clone(&cfg));
+            if let Some(tx) = g.senders.get(&key) {
+                let _ = tx.send(cfg);
+            }
+        }
     }
 }
 
@@ -264,5 +315,144 @@ mod tests {
 
         assert_eq!(*store.get(&key_a).await.unwrap(), cfg_a);
         assert_eq!(*store.get(&key_b).await.unwrap(), cfg_b);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_round_trip_preserves_configs_and_skips_invalid_keys() {
+        let store = AgentStore::new();
+        let key_b = AgentKey::new("team-b", "agent-a");
+        let key_a_2 = AgentKey::new("team-a", "agent-b");
+        let key_a_1 = AgentKey::new("team-a", "agent-a");
+
+        let cfg_b = AgentConfig {
+            max_tokens_per_hour: Some(1_000),
+            max_cost_per_day_microdollars: Some(500_000),
+            allowed_models: vec!["gpt-4o".into(), "claude-sonnet-4".into()],
+            safety_mode: "enforce".into(),
+            fail_mode: "closed".into(),
+            budget_action: CtrlBudgetAction::Throttle,
+            throttle_requests_per_minute: Some(7),
+        };
+        let cfg_a_2 = AgentConfig {
+            max_tokens_per_hour: None,
+            max_cost_per_day_microdollars: Some(250_000),
+            allowed_models: vec!["gpt-4o-mini".into()],
+            safety_mode: "monitor".into(),
+            fail_mode: "open".into(),
+            budget_action: CtrlBudgetAction::Alert,
+            throttle_requests_per_minute: None,
+        };
+        let cfg_a_1 = AgentConfig {
+            max_tokens_per_hour: Some(50_000),
+            max_cost_per_day_microdollars: None,
+            allowed_models: vec![],
+            safety_mode: "monitor".into(),
+            fail_mode: "closed".into(),
+            budget_action: CtrlBudgetAction::Pause,
+            throttle_requests_per_minute: None,
+        };
+
+        store.upsert(&key_b, cfg_b.clone()).await;
+        store.upsert(&key_a_2, cfg_a_2.clone()).await;
+        store.upsert(&key_a_1, cfg_a_1.clone()).await;
+
+        let mut exported = store.export_checkpoint().await;
+        assert_eq!(
+            exported
+                .iter()
+                .map(|e| (e.namespace.as_str(), e.agent_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("team-a", "agent-a"),
+                ("team-a", "agent-b"),
+                ("team-b", "agent-a"),
+            ]
+        );
+
+        exported.push(AgentConfigCheckpointEntry {
+            namespace: String::new(),
+            agent_id: "bad-empty-ns".into(),
+            config: AgentConfig::default(),
+        });
+        exported.push(AgentConfigCheckpointEntry {
+            namespace: "bad/ns".into(),
+            agent_id: "agent-bad".into(),
+            config: AgentConfig::default(),
+        });
+
+        let restored = AgentStore::new();
+        let mut rx_b = restored.subscribe(&key_b).await;
+        restored
+            .upsert(&AgentKey::new("stale", "old-agent"), AgentConfig::default())
+            .await;
+
+        restored.restore_checkpoint(exported).await;
+
+        assert_eq!(*restored.get(&key_a_1).await.unwrap(), cfg_a_1);
+        assert_eq!(*restored.get(&key_a_2).await.unwrap(), cfg_a_2);
+        assert_eq!(*restored.get(&key_b).await.unwrap(), cfg_b);
+        assert_eq!(*rx_b.recv().await.unwrap(), cfg_b);
+        assert!(
+            restored
+                .get(&AgentKey::new("stale", "old-agent"))
+                .await
+                .is_none()
+        );
+        assert!(
+            restored
+                .get(&AgentKey::new("", "bad-empty-ns"))
+                .await
+                .is_none()
+        );
+        assert!(
+            restored
+                .get(&AgentKey::new("bad/ns", "agent-bad"))
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn checkpoint_entry_serializes_flattened_camel_case_and_defaults_missing_fields() {
+        let entry = AgentConfigCheckpointEntry {
+            namespace: "team-a".into(),
+            agent_id: "agent-1".into(),
+            config: AgentConfig {
+                max_tokens_per_hour: Some(100),
+                max_cost_per_day_microdollars: Some(50_000),
+                allowed_models: vec!["gpt-4o".into()],
+                safety_mode: "enforce".into(),
+                fail_mode: "closed".into(),
+                budget_action: CtrlBudgetAction::Throttle,
+                throttle_requests_per_minute: Some(3),
+            },
+        };
+
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "namespace": "team-a",
+                "agentId": "agent-1",
+                "maxTokensPerHour": 100,
+                "maxCostPerDayMicrodollars": 50_000,
+                "allowedModels": ["gpt-4o"],
+                "safetyMode": "enforce",
+                "failMode": "closed",
+                "budgetAction": "throttle",
+                "throttleRequestsPerMinute": 3
+            })
+        );
+        let round_tripped: AgentConfigCheckpointEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, entry);
+
+        let minimal: AgentConfigCheckpointEntry = serde_json::from_value(serde_json::json!({
+            "namespace": "team-a",
+            "agentId": "agent-minimal"
+        }))
+        .unwrap();
+        assert_eq!(minimal.namespace, "team-a");
+        assert_eq!(minimal.agent_id, "agent-minimal");
+        assert_eq!(minimal.config, AgentConfig::default());
     }
 }

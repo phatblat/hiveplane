@@ -140,4 +140,21 @@ NO_TOKEN=$(helm template hp . \
 NO_TOKEN_COUNT=$(echo "$NO_TOKEN" | grep -cE '^  name: hiveplane-ctrl-shared-token$' || true)
 [ "$NO_TOKEN_COUNT" -eq 0 ] || fail "expected 0 hiveplane-ctrl-shared-token Secrets when ctrl.sharedToken is empty, got $NO_TOKEN_COUNT"
 
+echo "--- ctrl checkpoint ConfigMap renders budget-checkpoint.json and Role stays least-privilege"
+CTRL_CM=$(helm template hp . --show-only templates/ctrl-checkpoint-configmap.yaml)
+echo "$CTRL_CM" | grep -qE '^  budget-checkpoint\.json:' \
+  || fail "expected ctrl checkpoint ConfigMap to render budget-checkpoint.json"
+CTRL_ROLE=$(helm template hp . --show-only templates/ctrl-role.yaml)
+CTRL_ROLE_RULES=$(echo "$CTRL_ROLE" | grep -cE '^\s+- apiGroups:' || true)
+[ "$CTRL_ROLE_RULES" -eq 1 ] || fail "expected ctrl checkpoint Role to have exactly 1 rule, got $CTRL_ROLE_RULES"
+echo "$CTRL_ROLE" | grep -qE 'resources: \["configmaps"\]' \
+  || fail "expected ctrl checkpoint Role to grant configmaps"
+echo "$CTRL_ROLE" | grep -qE 'resourceNames: \["hiveplane-ctrl-budget-checkpoint"\]' \
+  || fail "expected ctrl checkpoint Role to restrict resourceNames to hiveplane-ctrl-budget-checkpoint"
+echo "$CTRL_ROLE" | grep -qE 'verbs: \["get", "patch"\]' \
+  || fail "expected ctrl checkpoint Role to grant only get and patch"
+if echo "$CTRL_ROLE" | grep -q 'agents'; then
+  fail "ctrl checkpoint Role must not grant access to agents CRs"
+fi
+
 echo "all chart assertions passed"

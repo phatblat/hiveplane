@@ -12,12 +12,14 @@ use serde::{Deserialize, Serialize};
 use crate::agent_store::{AgentConfig, AgentKey, AgentStore, CtrlBudgetAction};
 use crate::auth::SharedToken;
 use crate::budget::{BudgetLedger, usd_to_microdollars};
+use crate::checkpoint::CheckpointManager;
 
 #[derive(Clone)]
 pub struct HttpState {
     store: Arc<AgentStore>,
     ledger: Arc<BudgetLedger>,
     shared_token: Option<SharedToken>,
+    checkpoint: Option<Arc<CheckpointManager>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +58,15 @@ pub fn router_with_auth_and_ledger(
     ledger: Arc<BudgetLedger>,
     shared_token: Option<SharedToken>,
 ) -> Router {
+    router_with_checkpoint(store, ledger, shared_token, None)
+}
+
+pub fn router_with_checkpoint(
+    store: Arc<AgentStore>,
+    ledger: Arc<BudgetLedger>,
+    shared_token: Option<SharedToken>,
+    checkpoint: Option<Arc<CheckpointManager>>,
+) -> Router {
     Router::new()
         .route(
             "/internal/agents/{namespace}/{agent_id}/config",
@@ -69,6 +80,7 @@ pub fn router_with_auth_and_ledger(
             store,
             ledger,
             shared_token,
+            checkpoint,
         })
 }
 
@@ -131,6 +143,16 @@ async fn put_agent_config(
             .and_then(|b| b.throttle_requests_per_minute),
     };
     state.store.upsert(&key, config).await;
+    if let Some(checkpoint) = &state.checkpoint
+        && let Err(error) = checkpoint.flush().await
+    {
+        tracing::warn!(
+            namespace = %key.namespace,
+            agent_id = %key.agent_id,
+            error = %error,
+            "ctrl: failed to flush checkpoint after config update"
+        );
+    }
     tracing::info!(
         namespace = %key.namespace,
         agent_id = %key.agent_id,
@@ -549,5 +571,100 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn put_config_flushes_checkpoint_write_through() {
+        let store = make_store().await;
+        let ledger = crate::budget::BudgetLedger::new();
+        let backend = crate::checkpoint::MemoryCheckpointBackend::new();
+        let checkpoint = CheckpointManager::new(
+            Arc::clone(&backend) as Arc<dyn crate::checkpoint::CheckpointBackend>,
+            Arc::clone(&store),
+            Arc::clone(&ledger),
+        );
+        let app = router_with_checkpoint(
+            Arc::clone(&store),
+            Arc::clone(&ledger),
+            None,
+            Some(checkpoint),
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/agents/team-a/agent-persist/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"allowed_models":["gpt-4o"],"budget":{"max_tokens_per_hour":100,"action":"throttle","throttle_requests_per_minute":3},"fail_mode":"closed"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(backend.raw().await.is_some());
+
+        let restored_store = AgentStore::new();
+        let restored_ledger = crate::budget::BudgetLedger::new();
+        let restored_manager = CheckpointManager::new(
+            backend as Arc<dyn crate::checkpoint::CheckpointBackend>,
+            Arc::clone(&restored_store),
+            restored_ledger,
+        );
+        restored_manager.restore_all().await.unwrap();
+
+        let cfg = restored_store
+            .get(&AgentKey::new("team-a", "agent-persist"))
+            .await
+            .expect("config should be persisted to checkpoint backend");
+        assert_eq!(cfg.allowed_models, vec!["gpt-4o".to_string()]);
+        assert_eq!(cfg.max_tokens_per_hour, Some(100));
+        assert_eq!(cfg.budget_action, CtrlBudgetAction::Throttle);
+        assert_eq!(cfg.throttle_requests_per_minute, Some(3));
+        assert_eq!(cfg.fail_mode, "closed");
+    }
+
+    #[tokio::test]
+    async fn put_config_returns_200_when_checkpoint_flush_fails() {
+        let store = make_store().await;
+        let ledger = crate::budget::BudgetLedger::new();
+        let backend = crate::checkpoint::MemoryCheckpointBackend::new();
+        backend.set_fail_saves(true);
+        let checkpoint = CheckpointManager::new(
+            Arc::clone(&backend) as Arc<dyn crate::checkpoint::CheckpointBackend>,
+            Arc::clone(&store),
+            Arc::clone(&ledger),
+        );
+        let app = router_with_checkpoint(
+            Arc::clone(&store),
+            Arc::clone(&ledger),
+            None,
+            Some(checkpoint),
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/agents/team-a/agent-transient/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"allowed_models":["gpt-4o"],"fail_mode":"closed"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(backend.raw().await.is_none());
+
+        let cfg = store
+            .get(&AgentKey::new("team-a", "agent-transient"))
+            .await
+            .expect("in-memory store should still be updated");
+        assert_eq!(cfg.allowed_models, vec!["gpt-4o".to_string()]);
+        assert_eq!(cfg.fail_mode, "closed");
     }
 }
