@@ -442,9 +442,12 @@ mod tests {
             sandbox_level: SandboxLevel::Basic,
             ..Default::default()
         };
-        let rules = build_egress_rules(&security, &default_ctrl_target()).await;
+        let target = default_ctrl_target();
+        let rules = build_egress_rules(&security, &target).await;
         // DNS + narrow ctrl gRPC only; no broad cluster CIDR IPBlock rule.
         assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0], dns_egress_rule());
+        assert_eq!(rules[1], ctrl_egress_rule(&target));
         assert!(
             rules
                 .iter()
@@ -458,9 +461,12 @@ mod tests {
             sandbox_level: SandboxLevel::Strict,
             ..Default::default()
         };
-        let rules = build_egress_rules(&security, &default_ctrl_target()).await;
+        let target = default_ctrl_target();
+        let rules = build_egress_rules(&security, &target).await;
         // DNS + narrow ctrl gRPC only (no allowed endpoints specified).
         assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0], dns_egress_rule());
+        assert_eq!(rules[1], ctrl_egress_rule(&target));
         assert!(
             rules
                 .iter()

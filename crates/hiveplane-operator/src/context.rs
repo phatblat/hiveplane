@@ -28,7 +28,8 @@ impl ProxySettings {
         };
         let port = reqwest::Url::parse(&self.ctrl_grpc_url)
             .ok()
-            .and_then(|url| url.port())
+            .and_then(|url| url.port_or_known_default())
+            .filter(|&port| port != 0)
             .unwrap_or(hiveplane_core::ctrl::GRPC_PORT);
         crate::sandbox::network::CtrlEgressTarget { namespace, port }
     }
@@ -113,14 +114,47 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_egress_target_falls_back_on_blank_namespace_and_missing_port() {
-        let settings = ProxySettings {
-            ctrl_grpc_url: "http://hiveplane-ctrl.custom-ns.svc.cluster.local".to_string(),
-            ctrl_namespace: "  \t ".to_string(),
-            ..Default::default()
-        };
-        let target = settings.ctrl_egress_target();
-        assert_eq!(target.namespace, "hiveplane");
-        assert_eq!(target.port, hiveplane_core::ctrl::GRPC_PORT);
+    fn ctrl_egress_target_preserves_http_and_https_default_ports() {
+        for (url, expected_port) in [
+            ("http://hiveplane-ctrl.custom-ns.svc.cluster.local:80", 80),
+            ("http://hiveplane-ctrl.custom-ns.svc.cluster.local", 80),
+            (
+                "https://hiveplane-ctrl.custom-ns.svc.cluster.local:443",
+                443,
+            ),
+            ("https://hiveplane-ctrl.custom-ns.svc.cluster.local", 443),
+        ] {
+            let settings = ProxySettings {
+                ctrl_grpc_url: url.to_string(),
+                ctrl_namespace: "custom-ns".to_string(),
+                ..Default::default()
+            };
+            let target = settings.ctrl_egress_target();
+            assert_eq!(target.namespace, "custom-ns");
+            assert_eq!(target.port, expected_port, "unexpected port for {url}");
+        }
+    }
+
+    #[test]
+    fn ctrl_egress_target_falls_back_on_blank_namespace_zero_port_and_unparseable_url() {
+        for url in [
+            "",
+            "not-a-url",
+            "grpc://hiveplane-ctrl.custom-ns.svc.cluster.local",
+            "http://hiveplane-ctrl.custom-ns.svc.cluster.local:0",
+        ] {
+            let settings = ProxySettings {
+                ctrl_grpc_url: url.to_string(),
+                ctrl_namespace: "  \t ".to_string(),
+                ..Default::default()
+            };
+            let target = settings.ctrl_egress_target();
+            assert_eq!(target.namespace, "hiveplane");
+            assert_eq!(
+                target.port,
+                hiveplane_core::ctrl::GRPC_PORT,
+                "expected GRPC_PORT fallback for {url:?}"
+            );
+        }
     }
 }
