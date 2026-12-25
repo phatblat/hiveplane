@@ -10,7 +10,7 @@ The fork already routes `provider: omp` through `hiveplane-proxy`'s `/omp/*` end
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
