@@ -236,4 +236,31 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
+
+    #[tokio::test]
+    async fn put_config_maps_budget_action_to_budget_blocks() {
+        for (action_json, expected_blocks) in [
+            (r#"{"budget":{"action":"alert"}}"#, false),
+            (r#"{"budget":{"action":"pause"}}"#, true),
+            (r#"{"budget":{"action":"throttle"}}"#, true),
+            (r#"{"budget":{"max_tokens_per_hour":100}}"#, true),
+        ] {
+            let store = make_store().await;
+            let app = router(Arc::clone(&store));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/agents/agent-action/config")
+                        .header("content-type", "application/json")
+                        .body(Body::from(action_json))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let cfg = store.get("agent-action").await.expect("config stored");
+            assert_eq!(cfg.budget_blocks, expected_blocks, "for {action_json}");
+        }
+    }
 }

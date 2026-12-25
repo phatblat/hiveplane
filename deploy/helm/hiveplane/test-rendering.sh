@@ -86,8 +86,9 @@ helm template hp . \
   --show-only templates/deployment.yaml \
   | grep -A1 "name: HIVEPLANE_PROXY_PRICING_JSON" | grep -q 'm1' \
   || fail "expected HIVEPLANE_PROXY_PRICING_JSON to carry the model m1"
-helm template hp . --show-only templates/deployment.yaml \
-  | grep -q HIVEPLANE_PROXY_PRICING_JSON \
-  && fail "HIVEPLANE_PROXY_PRICING_JSON must be absent when proxy.pricing is empty"
+DEFAULT_DEP=$(helm template hp . --show-only templates/deployment.yaml)
+if echo "$DEFAULT_DEP" | grep -q HIVEPLANE_PROXY_PRICING_JSON; then
+  fail "HIVEPLANE_PROXY_PRICING_JSON must be absent when proxy.pricing is empty"
+fi
 
 echo "all chart assertions passed"

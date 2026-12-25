@@ -22,6 +22,14 @@ pub fn refuse_unpriced(
     model: &str,
     prices: &PriceTable,
 ) -> Option<Response<Body>> {
+    if !state.ctrl_connected
+        && state
+            .disconnected_since
+            .is_none_or(|since| since.elapsed().as_secs() >= GRACE_SECS)
+        && state.fail_mode != "closed"
+    {
+        return None;
+    }
     if state.cost_limited
         && *provider != Provider::OmpGateway
         && model != "unknown"
@@ -117,5 +125,18 @@ mod tests {
         };
         let resp = check_and_respond(&state, "gpt-4o").expect("should reject");
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn refuse_unpriced_lifts_in_fail_open_after_grace() {
+        let state = CachedEnforcementState {
+            ctrl_connected: false,
+            disconnected_since: Some(Instant::now() - std::time::Duration::from_secs(60)),
+            fail_mode: "open".into(),
+            cost_limited: true,
+            ..Default::default()
+        };
+        let prices = PriceTable::embedded();
+        assert!(refuse_unpriced(&state, &Provider::OpenAI, "unpriced-model", &prices).is_none());
     }
 }

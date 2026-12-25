@@ -52,7 +52,10 @@ impl PriceTable {
         match std::env::var(PRICING_JSON_ENV) {
             Ok(raw) if !raw.trim().is_empty() => Self::with_overrides(&raw)
                 .with_context(|| format!("{PRICING_JSON_ENV} is not a valid price map")),
-            _ => Ok(Self::embedded()),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(Self::embedded()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("{PRICING_JSON_ENV} must be valid UTF-8")
+            }
         }
     }
 

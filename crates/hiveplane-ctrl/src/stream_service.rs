@@ -367,7 +367,7 @@ fn build_enforcement_state(
             injection_mode: cfg.safety_mode.clone(),
             allowed_paths: vec![],
         }),
-        cost_limited: cfg.max_cost_per_day_microdollars.is_some(),
+        cost_limited: cfg.budget_blocks && cfg.max_cost_per_day_microdollars.is_some(),
     }
 }
 
@@ -1094,6 +1094,12 @@ mod tests {
             ..Default::default()
         };
         assert!(build_enforcement_state(&limited, 1, 1).cost_limited);
+        let alert_only = AgentConfig {
+            max_cost_per_day_microdollars: Some(1_000),
+            budget_blocks: false,
+            ..Default::default()
+        };
+        assert!(!build_enforcement_state(&alert_only, 1, 1).cost_limited);
         assert!(!build_enforcement_state(&AgentConfig::default(), 1, 1).cost_limited);
     }
 }
