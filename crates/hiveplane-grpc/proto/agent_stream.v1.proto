@@ -17,6 +17,7 @@ message Handshake {
   string agent_id  = 1;
   string namespace = 2;
   string task_id   = 3;
+  string pod_name  = 4;
 }
 
 message MeteringEvent {
@@ -47,6 +48,7 @@ message EnforcementState {
   repeated string allowed_models          = 4;
   string          fail_mode               = 5;
   SafetyConfig    safety                  = 6;
+  bool            cost_limited            = 7;
 }
 
 message SafetyConfig {

@@ -32,6 +32,7 @@ pub struct AgentConfigRequest {
 pub struct BudgetRequest {
     pub max_tokens_per_hour: Option<u64>,
     pub max_cost_per_day: Option<f64>,
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +93,7 @@ async fn put_agent_config(
         allowed_models: body.allowed_models.unwrap_or_default(),
         safety_mode: body.safety_mode.unwrap_or_else(|| "monitor".into()),
         fail_mode: body.fail_mode.unwrap_or_else(|| "open".into()),
+        budget_blocks: body.budget.as_ref().and_then(|b| b.action.as_deref()) != Some("alert"),
     };
     state.store.upsert(&agent_id, config).await;
     tracing::info!(agent_id = %agent_id, "ctrl: agent config updated");

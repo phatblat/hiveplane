@@ -211,6 +211,7 @@ async fn ctrl_grpc_accepts_matching_shared_token_when_configured() {
             agent_id: "agent-z".into(),
             namespace: "default".into(),
             task_id: "".into(),
+            pod_name: "pod-1".into(),
         })),
     })
     .await
@@ -266,6 +267,7 @@ async fn ctrl_grpc_rejects_duplicate_active_agent_stream() {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-1".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -289,6 +291,7 @@ async fn ctrl_grpc_rejects_duplicate_active_agent_stream() {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-2".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -348,6 +351,7 @@ async fn operator_push_then_stream_receives_enforcement_state() {
             agent_id: "agent-z".into(),
             namespace: "default".into(),
             task_id: "".into(),
+            pod_name: "pod-1".into(),
         })),
     })
     .await
@@ -393,6 +397,7 @@ fn spawn_proxy_stream(
         url,
         "agent-a".into(),
         "ns".into(),
+        "pod-1".into(),
         String::new(),
         None,
         "/nonexistent".into(),

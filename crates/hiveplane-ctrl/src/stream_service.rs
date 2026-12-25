@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use hiveplane_grpc::agent_stream_v1::{
@@ -8,7 +9,8 @@ use hiveplane_grpc::agent_stream_v1::{
     agent_stream_service_server::AgentStreamService, ctrl_message::Payload as CtrlPayload,
     sidecar_message::Payload as SidecarPayload,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -25,7 +27,11 @@ pub struct AgentStreamServiceImpl {
     pub shared_token: Option<SharedToken>,
     pub workload_identity_verifier: Option<Arc<dyn WorkloadIdentityVerifier>>,
     pub active_streams: Arc<ActiveAgentStreamRegistry>,
+    state_refresh_interval: Duration,
 }
+
+/// How often ctrl recomputes and pushes each stream's enforcement state.
+pub const STATE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 impl AgentStreamServiceImpl {
     pub fn new(
@@ -40,7 +46,13 @@ impl AgentStreamServiceImpl {
             shared_token,
             workload_identity_verifier,
             active_streams: Arc::new(ActiveAgentStreamRegistry::default()),
+            state_refresh_interval: STATE_REFRESH_INTERVAL,
         }
+    }
+
+    pub fn with_state_refresh_interval(mut self, interval: Duration) -> Self {
+        self.state_refresh_interval = interval;
+        self
     }
 }
 
@@ -121,6 +133,7 @@ impl AgentStreamService for AgentStreamServiceImpl {
         let ledger = Arc::clone(&self.ledger);
         let active_streams = Arc::clone(&self.active_streams);
         let workload_identity_verifier = self.workload_identity_verifier.clone();
+        let state_refresh_interval = self.state_refresh_interval;
 
         tokio::spawn(async move {
             handle_stream(
@@ -131,6 +144,7 @@ impl AgentStreamService for AgentStreamServiceImpl {
                 active_streams,
                 workload_token,
                 workload_identity_verifier,
+                state_refresh_interval,
             )
             .await;
         });
@@ -139,6 +153,7 @@ impl AgentStreamService for AgentStreamServiceImpl {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stream(
     mut inbound: Streaming<SidecarMessage>,
     tx: mpsc::Sender<Result<CtrlMessage, Status>>,
@@ -147,50 +162,45 @@ async fn handle_stream(
     active_streams: Arc<ActiveAgentStreamRegistry>,
     workload_token: Option<String>,
     workload_identity_verifier: Option<Arc<dyn WorkloadIdentityVerifier>>,
+    state_refresh_interval: Duration,
 ) {
     let mut agent_id: Option<String> = None;
     let mut active_stream_lease: Option<ActiveAgentStreamLease> = None;
-    let mut config_rx: Option<tokio::sync::broadcast::Receiver<Arc<AgentConfig>>> = None;
+    let mut config_rx: Option<broadcast::Receiver<Arc<AgentConfig>>> = None;
+    let mut refresh = tokio::time::interval(state_refresh_interval);
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The first tick completes at once; the handshake already sends a state.
+    refresh.reset();
 
     loop {
-        // Check for pending config broadcast (non-blocking)
-        if let Some(rx) = config_rx.as_mut() {
-            match rx.try_recv() {
-                Ok(cfg) => {
-                    let id = agent_id.as_deref().unwrap_or("");
-                    let (rem_tokens, rem_cost) = ledger
-                        .remaining(
-                            id,
-                            cfg.max_tokens_per_hour,
-                            cfg.max_cost_per_day_microdollars,
-                        )
-                        .await;
-                    let state = build_enforcement_state(&cfg, rem_tokens, rem_cost);
-                    if tx
-                        .send(Ok(CtrlMessage {
-                            payload: Some(CtrlPayload::State(state)),
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
+        let msg = tokio::select! {
+            msg = inbound.next() => match msg {
+                None | Some(Err(_)) => break,
+                Some(Ok(m)) => m,
+            },
+            cfg = recv_config(&mut config_rx) => {
+                let id = agent_id.as_deref().unwrap_or("");
+                if !send_state(&tx, &ledger, id, &cfg).await {
+                    break;
                 }
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
-                Err(_) => {}
+                continue;
             }
-        }
-
-        // Wait for next inbound message
-        let msg = match inbound.next().await {
-            None | Some(Err(_)) => break,
-            Some(Ok(m)) => m,
+            _ = refresh.tick(), if agent_id.is_some() => {
+                let id = agent_id.as_deref().unwrap_or("");
+                let cfg = store
+                    .get(id)
+                    .await
+                    .unwrap_or_else(|| Arc::new(AgentConfig::default()));
+                if !send_state(&tx, &ledger, id, &cfg).await {
+                    break;
+                }
+                continue;
+            }
         };
 
         match msg.payload {
             Some(SidecarPayload::Handshake(h)) => {
-                tracing::info!(agent_id = %h.agent_id, ns = %h.namespace, "ctrl: stream handshake");
+                tracing::info!(agent_id = %h.agent_id, ns = %h.namespace, pod = %h.pod_name, "ctrl: stream handshake");
                 if agent_id.is_some() {
                     tracing::warn!("ctrl: rejected repeated handshake on active stream");
                     let _ = tx
@@ -221,9 +231,12 @@ async fn handle_stream(
                         break;
                     }
                 }
-                let Some(lease) = active_streams.try_acquire(&h.agent_id) else {
+                let Some(lease) =
+                    active_streams.try_acquire(&format!("{}/{}", h.agent_id, h.pod_name))
+                else {
                     tracing::warn!(
                         agent_id = %h.agent_id,
+                        pod = %h.pod_name,
                         "ctrl: rejected duplicate active agent stream"
                     );
                     let _ = tx
@@ -239,21 +252,7 @@ async fn handle_stream(
                     .get(&h.agent_id)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                let (rem_tokens, rem_cost) = ledger
-                    .remaining(
-                        &h.agent_id,
-                        cfg.max_tokens_per_hour,
-                        cfg.max_cost_per_day_microdollars,
-                    )
-                    .await;
-                let state = build_enforcement_state(&cfg, rem_tokens, rem_cost);
-                if tx
-                    .send(Ok(CtrlMessage {
-                        payload: Some(CtrlPayload::State(state)),
-                    }))
-                    .await
-                    .is_err()
-                {
+                if !send_state(&tx, &ledger, &h.agent_id, &cfg).await {
                     break;
                 }
             }
@@ -271,21 +270,7 @@ async fn handle_stream(
                     .get(&id)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                let (rem_tokens, rem_cost) = ledger
-                    .remaining(
-                        &id,
-                        cfg.max_tokens_per_hour,
-                        cfg.max_cost_per_day_microdollars,
-                    )
-                    .await;
-                let state = build_enforcement_state(&cfg, rem_tokens, rem_cost);
-                if tx
-                    .send(Ok(CtrlMessage {
-                        payload: Some(CtrlPayload::State(state)),
-                    }))
-                    .await
-                    .is_err()
-                {
+                if !send_state(&tx, &ledger, &id, &cfg).await {
                     break;
                 }
                 let _ = tx
@@ -312,21 +297,7 @@ async fn handle_stream(
                     .get(&id)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                let (rem_tokens, rem_cost) = ledger
-                    .remaining(
-                        &id,
-                        cfg.max_tokens_per_hour,
-                        cfg.max_cost_per_day_microdollars,
-                    )
-                    .await;
-                let state = build_enforcement_state(&cfg, rem_tokens, rem_cost);
-                if tx
-                    .send(Ok(CtrlMessage {
-                        payload: Some(CtrlPayload::State(state)),
-                    }))
-                    .await
-                    .is_err()
-                {
+                if !send_state(&tx, &ledger, &id, &cfg).await {
                     break;
                 }
             }
@@ -340,12 +311,51 @@ async fn handle_stream(
     drop(active_stream_lease);
 }
 
+/// Wait for the next config broadcast for this stream's agent. Pends forever
+/// without a subscription or once the channel is closed.
+async fn recv_config(rx: &mut Option<broadcast::Receiver<Arc<AgentConfig>>>) -> Arc<AgentConfig> {
+    loop {
+        let Some(receiver) = rx.as_mut() else {
+            return std::future::pending().await;
+        };
+        match receiver.recv().await {
+            Ok(cfg) => return cfg,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => *rx = None,
+        }
+    }
+}
+
+/// Compute the agent's enforcement state from the ledger and push it.
+/// Returns `false` when the stream's receiver is gone.
+async fn send_state(
+    tx: &mpsc::Sender<Result<CtrlMessage, Status>>,
+    ledger: &BudgetLedger,
+    id: &str,
+    cfg: &AgentConfig,
+) -> bool {
+    let (rem_tokens, rem_cost) = ledger
+        .remaining(
+            id,
+            cfg.max_tokens_per_hour,
+            cfg.max_cost_per_day_microdollars,
+        )
+        .await;
+    let state = build_enforcement_state(cfg, rem_tokens, rem_cost);
+    tx.send(Ok(CtrlMessage {
+        payload: Some(CtrlPayload::State(state)),
+    }))
+    .await
+    .is_ok()
+}
+
 fn build_enforcement_state(
     cfg: &AgentConfig,
     remaining_tokens: i64,
     remaining_cost_microdollars: i64,
 ) -> EnforcementState {
-    let allow_traffic = remaining_tokens > 0 && remaining_cost_microdollars > 0;
+    let allow_traffic =
+        !cfg.budget_blocks || (remaining_tokens > 0 && remaining_cost_microdollars > 0);
     EnforcementState {
         allow_traffic,
         budget_remaining_tokens: remaining_tokens,
@@ -357,6 +367,7 @@ fn build_enforcement_state(
             injection_mode: cfg.safety_mode.clone(),
             allowed_paths: vec![],
         }),
+        cost_limited: cfg.max_cost_per_day_microdollars.is_some(),
     }
 }
 
@@ -412,9 +423,20 @@ mod tests {
         Arc<crate::agent_store::AgentStore>,
         Arc<crate::budget::BudgetLedger>,
     ) {
+        spawn_test_server_with_refresh(STATE_REFRESH_INTERVAL).await
+    }
+
+    async fn spawn_test_server_with_refresh(
+        interval: Duration,
+    ) -> (
+        AgentStreamServiceClient<Channel>,
+        Arc<crate::agent_store::AgentStore>,
+        Arc<crate::budget::BudgetLedger>,
+    ) {
         let store = crate::agent_store::AgentStore::new();
         let ledger = crate::budget::BudgetLedger::new();
-        let svc = AgentStreamServiceImpl::new(Arc::clone(&store), Arc::clone(&ledger), None, None);
+        let svc = AgentStreamServiceImpl::new(Arc::clone(&store), Arc::clone(&ledger), None, None)
+            .with_state_refresh_interval(interval);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -503,6 +525,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-1".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -539,6 +562,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-1".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -583,6 +607,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-1".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -628,6 +653,7 @@ mod tests {
                     agent_id: "agent-a".into(),
                     namespace: "default".into(),
                     task_id: "task-1".into(),
+                    pod_name: "pod-1".into(),
                 })),
             })
             .await
@@ -651,6 +677,7 @@ mod tests {
                     agent_id: "agent-a".into(),
                     namespace: "default".into(),
                     task_id: "task-2".into(),
+                    pod_name: "pod-1".into(),
                 })),
             })
             .await
@@ -685,6 +712,7 @@ mod tests {
                 agent_id: "agent-a".into(),
                 namespace: "default".into(),
                 task_id: "task-1".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -694,6 +722,7 @@ mod tests {
                 agent_id: "agent-b".into(),
                 namespace: "default".into(),
                 task_id: "task-2".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -743,6 +772,7 @@ mod tests {
                 agent_id: "agent-b".into(),
                 namespace: "default".into(),
                 task_id: "".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -804,6 +834,7 @@ mod tests {
                 agent_id: "agent-snapshot".into(),
                 namespace: "default".into(),
                 task_id: "".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -860,6 +891,7 @@ mod tests {
                 agent_id: "agent-negative-cost".into(),
                 namespace: "default".into(),
                 task_id: "".into(),
+                pod_name: "pod-1".into(),
             })),
         })
         .await
@@ -888,5 +920,180 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(updated.budget_remaining_cost_microdollars, 5_000_000);
+    }
+
+    fn handshake_message(agent: &str, pod: &str) -> SidecarMessage {
+        SidecarMessage {
+            payload: Some(SP::Handshake(Handshake {
+                agent_id: agent.into(),
+                namespace: "default".into(),
+                task_id: "".into(),
+                pod_name: pod.into(),
+            })),
+        }
+    }
+
+    fn metering_message(tokens: i64) -> SidecarMessage {
+        SidecarMessage {
+            payload: Some(SP::Metering(MeteringEvent {
+                model: "gpt-4o".into(),
+                prompt_tokens: tokens,
+                output_tokens: 0,
+                cost_microdollars: 0,
+                timestamp_ms: 0,
+            })),
+        }
+    }
+
+    /// Read messages until a `State` arrives, or fail after `within`.
+    async fn next_state(
+        stream: &mut tonic::Streaming<CtrlMessage>,
+        within: Duration,
+    ) -> EnforcementState {
+        tokio::time::timeout(within, async {
+            loop {
+                let msg = stream.message().await.unwrap().expect("stream ended");
+                if let Some(CtrlPayload::State(state)) = msg.payload {
+                    return state;
+                }
+            }
+        })
+        .await
+        .expect("no state arrived in time")
+    }
+
+    #[tokio::test]
+    async fn two_pods_of_one_agent_stream_at_once_and_share_the_ledger() {
+        let (mut client, _store, ledger) = spawn_test_server().await;
+
+        let (tx1, rx1) = tokio::sync::mpsc::channel(8);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(8);
+        tx1.send(handshake_message("agent", "p1")).await.unwrap();
+        tx2.send(handshake_message("agent", "p2")).await.unwrap();
+        let mut s1 = client
+            .stream(ReceiverStream::new(rx1))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut s2 = client
+            .stream(ReceiverStream::new(rx2))
+            .await
+            .unwrap()
+            .into_inner();
+        next_state(&mut s1, Duration::from_secs(2)).await;
+        next_state(&mut s2, Duration::from_secs(2)).await;
+
+        tx1.send(metering_message(10)).await.unwrap();
+        tx2.send(metering_message(10)).await.unwrap();
+        // Each metering event is answered with a state, so both are recorded by then.
+        next_state(&mut s1, Duration::from_secs(2)).await;
+        next_state(&mut s2, Duration::from_secs(2)).await;
+
+        assert_eq!(ledger.snapshot("agent").await.0, 20);
+    }
+
+    #[tokio::test]
+    async fn config_change_reaches_an_idle_stream() {
+        let (mut client, store, _ledger) = spawn_test_server().await;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(handshake_message("agent", "p1")).await.unwrap();
+        let mut stream = client
+            .stream(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        next_state(&mut stream, Duration::from_secs(2)).await;
+
+        store
+            .upsert(
+                "agent",
+                AgentConfig {
+                    allowed_models: vec!["gpt-4o".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let state = next_state(&mut stream, Duration::from_secs(1)).await;
+        assert_eq!(state.allowed_models, vec!["gpt-4o".to_string()]);
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn refresh_pushes_state_when_usage_changes_elsewhere() {
+        let (mut client, store, ledger) =
+            spawn_test_server_with_refresh(Duration::from_millis(100)).await;
+        store
+            .upsert(
+                "agent",
+                AgentConfig {
+                    max_tokens_per_hour: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(handshake_message("agent", "p1")).await.unwrap();
+        let mut stream = client
+            .stream(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            next_state(&mut stream, Duration::from_secs(2))
+                .await
+                .allow_traffic
+        );
+
+        ledger.record("agent", 10, 0).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let state = next_state(&mut stream, remaining).await;
+            if !state.allow_traffic {
+                break;
+            }
+        }
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn alert_action_never_blocks() {
+        let (mut client, store, ledger) = spawn_test_server().await;
+        store
+            .upsert(
+                "agent",
+                AgentConfig {
+                    max_tokens_per_hour: Some(5),
+                    budget_blocks: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        ledger.record("agent", 10, 0).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(handshake_message("agent", "p1")).await.unwrap();
+        let mut stream = client
+            .stream(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let state = next_state(&mut stream, Duration::from_secs(2)).await;
+
+        assert!(state.allow_traffic);
+        assert!(state.budget_remaining_tokens < 0);
+        drop(tx);
+    }
+
+    #[test]
+    fn cost_limited_reflects_max_cost_per_day() {
+        let limited = AgentConfig {
+            max_cost_per_day_microdollars: Some(1_000),
+            ..Default::default()
+        };
+        assert!(build_enforcement_state(&limited, 1, 1).cost_limited);
+        assert!(!build_enforcement_state(&AgentConfig::default(), 1, 1).cost_limited);
     }
 }
