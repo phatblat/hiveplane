@@ -116,7 +116,10 @@ pub async fn forward_request(
 
     // Pre-flight enforcement gate — checks CachedEnforcementState from ctrl.
     let mut enforcement = state.enforcement.borrow().clone();
-    if *provider == Provider::OmpGateway && body_bytes.is_empty() {
+    if *provider == Provider::OmpGateway
+        && method == axum::http::Method::GET
+        && body_bytes.is_empty()
+    {
         // omp lists the gateway's models with a bodyless GET before its first turn. It names
         // no model, so the allowlist has nothing to check; the budget gate still applies.
         enforcement.allowed_models.clear();
@@ -124,9 +127,13 @@ pub async fn forward_request(
     if let Some(resp) = crate::enforcement::check_and_respond(&enforcement, &model_name) {
         return Ok(resp);
     }
-    if let Some(resp) =
-        crate::enforcement::refuse_unpriced(&enforcement, provider, &model_name, &state.price_table)
-    {
+    if let Some(resp) = crate::enforcement::refuse_unpriced(
+        &enforcement,
+        provider,
+        &model_name,
+        !body_bytes.is_empty(),
+        &state.price_table,
+    ) {
         return Ok(resp);
     }
 
@@ -547,17 +554,21 @@ fn parse_model_name(
         }
     }
 
-    let request: RequestModelFields = match serde_json::from_slice(body_bytes) {
-        Ok(fields) => fields,
-        Err(_) => return Ok("unknown".to_string()),
+    if body_bytes.is_empty() {
+        return Ok("unknown".to_string());
+    }
+
+    let request: RequestModelFields = serde_json::from_slice(body_bytes)
+        .map_err(|err| ProxyError::InvalidRequest(format!("invalid JSON request body: {err}")))?;
+
+    let model_field = match provider {
+        Provider::OmpGateway => request.model_id.as_deref(),
+        Provider::OpenAI | Provider::Anthropic | Provider::Gemini | Provider::Ollama => {
+            request.model.as_deref()
+        }
     };
 
-    if let Some(model) = [&request.model, &request.model_id]
-        .into_iter()
-        .flatten()
-        .map(|model| model.trim())
-        .find(|model| !model.is_empty())
-    {
+    if let Some(model) = model_field.map(str::trim).filter(|model| !model.is_empty()) {
         return Ok(model.to_string());
     }
 
@@ -568,9 +579,13 @@ fn parse_model_name(
         || request.context.is_some();
 
     if looks_like_generation_payload {
-        return Err(ProxyError::InvalidRequest(
-            "request body must include a non-empty `model` field".to_string(),
-        ));
+        let field_name = match provider {
+            Provider::OmpGateway => "modelId",
+            Provider::OpenAI | Provider::Anthropic | Provider::Gemini | Provider::Ollama => "model",
+        };
+        return Err(ProxyError::InvalidRequest(format!(
+            "request body must include a non-empty `{field_name}` field"
+        )));
     }
 
     Ok("unknown".to_string())
@@ -810,27 +825,114 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_model_name_allows_invalid_json_with_unknown_model() {
-        let model = parse_model_name(&Provider::OpenAI, "", b"not-json")
-            .expect("invalid JSON should pass through");
-        assert_eq!(model, "unknown");
+    fn test_parse_model_name_allows_empty_body_with_unknown_model() {
+        assert_eq!(
+            parse_model_name(&Provider::OpenAI, "", b"").expect("empty body should pass through"),
+            "unknown"
+        );
+        assert_eq!(
+            parse_model_name(&Provider::OmpGateway, "", b"")
+                .expect("empty body on omp should pass through"),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn test_parse_model_name_rejects_malformed_non_empty_json() {
+        let error = parse_model_name(&Provider::OpenAI, "", b"not-json")
+            .expect_err("malformed JSON must fail");
+        assert!(matches!(error, ProxyError::InvalidRequest(_)));
+
+        let non_object = parse_model_name(&Provider::OpenAI, "", b"[1,2,3]")
+            .expect_err("non-object JSON must fail");
+        assert!(matches!(non_object, ProxyError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn test_parse_model_name_rejects_duplicate_model_keys() {
+        let error = parse_model_name(
+            &Provider::OpenAI,
+            "",
+            br#"{"model":"gpt-4o","model":"unpriced-model","messages":[]}"#,
+        )
+        .expect_err("duplicate model key must fail");
+        assert!(matches!(error, ProxyError::InvalidRequest(_)));
+
+        let omp_error = parse_model_name(
+            &Provider::OmpGateway,
+            "",
+            br#"{"modelId":"allowed","modelId":"anthropic/claude-opus-5","context":{}}"#,
+        )
+        .expect_err("duplicate modelId key must fail");
+        assert!(matches!(omp_error, ProxyError::InvalidRequest(_)));
     }
 
     #[test]
     fn test_parse_model_name_reads_pi_native_model_id() {
         let body = br#"{"modelId":"anthropic/claude-sonnet-5","context":{"messages":[]},"options":{},"stream":true}"#;
         assert_eq!(
-            parse_model_name(&Provider::OpenAI, "", body).expect("modelId should parse"),
+            parse_model_name(&Provider::OmpGateway, "", body).expect("modelId should parse"),
             "anthropic/claude-sonnet-5"
         );
+    }
+
+    #[test]
+    fn test_parse_model_name_omp_reads_model_id_and_ignores_model() {
+        let body =
+            br#"{"model":"allowed","modelId":"anthropic/claude-opus-5","context":{"messages":[]}}"#;
+        assert_eq!(
+            parse_model_name(&Provider::OmpGateway, "", body)
+                .expect("omp must read modelId and ignore model"),
+            "anthropic/claude-opus-5"
+        );
+    }
+
+    #[test]
+    fn test_parse_model_name_omp_rejects_model_without_model_id() {
+        let error = parse_model_name(
+            &Provider::OmpGateway,
+            "",
+            br#"{"model":"allowed","context":{"messages":[]}}"#,
+        )
+        .expect_err("omp turn carrying only model must fail");
+        match error {
+            ProxyError::InvalidRequest(message) => {
+                assert!(message.contains("non-empty `modelId` field"), "{message}");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_model_name_openai_ignores_model_id() {
+        let error = parse_model_name(
+            &Provider::OpenAI,
+            "",
+            br#"{"modelId":"anthropic/claude-sonnet-5","context":{"messages":[]}}"#,
+        )
+        .expect_err("openai must ignore modelId and require model");
+        match error {
+            ProxyError::InvalidRequest(message) => {
+                assert!(message.contains("non-empty `model` field"), "{message}");
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+
+        let unknown = parse_model_name(
+            &Provider::OpenAI,
+            "",
+            br#"{"modelId":"anthropic/claude-sonnet-5"}"#,
+        )
+        .expect("non-generation body with only modelId yields unknown on openai");
+        assert_eq!(unknown, "unknown");
     }
 
     #[test]
     fn test_parse_model_name_skips_non_string_model_for_model_id() {
         let body = br#"{"model":{"id":"ignored"},"modelId":"openai-codex/gpt-5","context":{"messages":[]}}"#;
         assert_eq!(
-            parse_model_name(&Provider::OpenAI, "", body)
-                .expect("modelId should win over a non-string model"),
+            parse_model_name(&Provider::OmpGateway, "", body)
+                .expect("modelId should parse even with a non-string model field"),
             "openai-codex/gpt-5"
         );
     }
@@ -838,11 +940,11 @@ mod tests {
     #[test]
     fn test_parse_model_name_rejects_pi_native_payload_without_model() {
         let error = parse_model_name(
-            &Provider::OpenAI,
+            &Provider::OmpGateway,
             "",
             br#"{"context":{"messages":[]},"stream":true}"#,
         )
-        .expect_err("a pi-native turn without a model must fail");
+        .expect_err("a pi-native turn without a modelId must fail");
         assert!(matches!(error, ProxyError::InvalidRequest(_)));
     }
 
