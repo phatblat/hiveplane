@@ -16,7 +16,7 @@ const CHECKPOINT_DATA_KEY: &str = "budget-checkpoint.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BudgetCheckpointDocument {
+struct CtrlCheckpointDocument {
     #[serde(default)]
     entries: Vec<BudgetCheckpointEntry>,
     #[serde(default)]
@@ -62,12 +62,16 @@ impl CheckpointBackend for KubernetesCheckpointStore {
         self.configmaps
             .patch(
                 &self.name,
-                &PatchParams::apply("hiveplane-ctrl"),
+                &checkpoint_patch_params(),
                 &Patch::Apply(&patch),
             )
             .await?;
         Ok(())
     }
+}
+
+fn checkpoint_patch_params() -> PatchParams {
+    PatchParams::apply("hiveplane-ctrl").force()
 }
 
 fn build_configmap_patch(name: &str, payload: &str) -> serde_json::Value {
@@ -146,7 +150,10 @@ impl CheckpointManager {
         let Some(raw) = self.backend.load().await? else {
             return Ok(());
         };
-        let document: BudgetCheckpointDocument = serde_json::from_str(&raw)?;
+        if raw.trim().is_empty() {
+            return Ok(());
+        }
+        let document: CtrlCheckpointDocument = serde_json::from_str(&raw)?;
         self.ledger.restore_checkpoint(document.entries).await;
         self.store.restore_checkpoint(document.configs).await;
         Ok(())
@@ -154,7 +161,7 @@ impl CheckpointManager {
 
     pub async fn flush(&self) -> anyhow::Result<()> {
         let _guard = self.flush_lock.lock().await;
-        let document = BudgetCheckpointDocument {
+        let document = CtrlCheckpointDocument {
             entries: self.ledger.export_checkpoint().await,
             configs: self.store.export_checkpoint().await,
         };
@@ -201,7 +208,7 @@ mod tests {
 
     #[test]
     fn checkpoint_document_serializes_camel_case_shape() {
-        let document = BudgetCheckpointDocument {
+        let document = CtrlCheckpointDocument {
             entries: vec![BudgetCheckpointEntry {
                 namespace: "default".to_string(),
                 agent_id: "agent-a".to_string(),
@@ -249,7 +256,7 @@ mod tests {
 
     #[test]
     fn checkpoint_document_deserializes_legacy_entries_without_namespace_or_configs() {
-        let document: BudgetCheckpointDocument = serde_json::from_value(serde_json::json!({
+        let document: CtrlCheckpointDocument = serde_json::from_value(serde_json::json!({
             "entries": [{
                 "agentId": "agent-a",
                 "tokensThisHour": 42,
@@ -326,5 +333,33 @@ mod tests {
         assert_eq!(*store2.get(&key_b).await.unwrap(), cfg_b);
         assert_eq!(ledger2.snapshot(&key_a).await, (150, 25_000));
         assert_eq!(ledger2.snapshot(&key_b).await, (80, 10_000));
+    }
+
+    #[test]
+    fn checkpoint_patch_params_forces_server_side_apply_ownership() {
+        let params = checkpoint_patch_params();
+        assert!(params.force);
+        assert_eq!(params.field_manager.as_deref(), Some("hiveplane-ctrl"));
+    }
+
+    #[tokio::test]
+    async fn restore_all_treats_empty_or_whitespace_payload_as_empty() {
+        for raw in ["", "   \n\t  "] {
+            let backend = MemoryCheckpointBackend::new();
+            backend.save(raw).await.unwrap();
+            let store = AgentStore::new();
+            let ledger = BudgetLedger::new();
+            let manager = CheckpointManager::new(
+                Arc::clone(&backend) as Arc<dyn CheckpointBackend>,
+                Arc::clone(&store),
+                Arc::clone(&ledger),
+            );
+            manager
+                .restore_all()
+                .await
+                .expect("empty or whitespace checkpoint should not fail startup");
+            assert!(store.export_checkpoint().await.is_empty());
+            assert!(ledger.export_checkpoint().await.is_empty());
+        }
     }
 }
