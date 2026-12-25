@@ -11,7 +11,7 @@ On the `gemini` route, `parse_model_name` and `gemini_model_from_path` (`crates/
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
