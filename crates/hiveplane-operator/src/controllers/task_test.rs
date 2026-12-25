@@ -19,10 +19,30 @@ fn make_task(name: &str) -> AgentTask {
 
 #[test]
 fn parse_duration_supports_seconds_minutes_and_hours() {
+    assert_eq!(parse_duration("1s"), Some(Duration::from_secs(1)));
     assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
     assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
     assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
     assert_eq!(parse_duration("5d"), Some(Duration::from_secs(5 * 86_400)));
+    assert_eq!(parse_duration("7d"), Some(Duration::from_secs(7 * 86_400)));
+}
+
+#[test]
+fn parse_duration_rejects_zero() {
+    for raw in ["0s", "0m", "0h", "0d"] {
+        assert_eq!(parse_duration(raw), None, "expected `{raw}` to be rejected");
+    }
+}
+
+#[test]
+fn parse_duration_rejects_overflow_without_panicking() {
+    for raw in [
+        "999999999999999999d",
+        "999999999999999999h",
+        "999999999999999999m",
+    ] {
+        assert_eq!(parse_duration(raw), None, "expected `{raw}` to return None");
+    }
 }
 
 #[test]
@@ -223,4 +243,139 @@ fn pod_is_assigned_to_matches_only_the_named_task() {
     assert!(pod_is_assigned_to(&assigned, "task-a"));
     assert!(!pod_is_assigned_to(&assigned, "task-b"));
     assert!(!pod_is_assigned_to(&pod(true, false, false), "task-a"));
+}
+
+#[test]
+fn delete_params_for_pod_sets_uid_and_resource_version_preconditions() {
+    let mut target = pod(true, true, false);
+    target.metadata.uid = Some("pod-uid-123".to_string());
+    target.metadata.resource_version = Some("42".to_string());
+
+    let params = delete_params_for_pod(&target);
+    let preconditions = params.preconditions.expect("preconditions should be set");
+    assert_eq!(preconditions.uid.as_deref(), Some("pod-uid-123"));
+    assert_eq!(preconditions.resource_version.as_deref(), Some("42"));
+
+    let empty = pod(true, true, false);
+    assert!(delete_params_for_pod(&empty).preconditions.is_none());
+}
+
+#[test]
+fn delete_error_status_classifies_404_as_gone_and_409_412_as_conflict() {
+    assert_eq!(
+        classify_delete_error_status(404),
+        Some(DeletePodOutcome::DeletedOrGone)
+    );
+    assert_eq!(
+        classify_delete_error_status(409),
+        Some(DeletePodOutcome::Conflict)
+    );
+    assert_eq!(
+        classify_delete_error_status(412),
+        Some(DeletePodOutcome::Conflict)
+    );
+    assert_eq!(classify_delete_error_status(403), None);
+    assert_eq!(classify_delete_error_status(500), None);
+}
+
+#[test]
+fn evaluate_running_pod_prefers_result_over_timeout_and_invalid_timestamp() {
+    let mut succeeded_pod = pod(true, true, false);
+    succeeded_pod.metadata.annotations.as_mut().unwrap().insert(
+        "hiveplane.dev/task-result".to_string(),
+        "succeeded".to_string(),
+    );
+    assert_eq!(
+        evaluate_running_pod(&succeeded_pod, "task-a", Some(true)),
+        RunningPodDecision::Succeeded
+    );
+    assert_eq!(
+        evaluate_running_pod(&succeeded_pod, "task-a", None),
+        RunningPodDecision::Succeeded
+    );
+
+    let mut failed_pod = pod(true, true, false);
+    let annotations = failed_pod.metadata.annotations.as_mut().unwrap();
+    annotations.insert(
+        "hiveplane.dev/task-result".to_string(),
+        "failed".to_string(),
+    );
+    annotations.insert("hiveplane.dev/task-error".to_string(), "boom".to_string());
+    assert_eq!(
+        evaluate_running_pod(&failed_pod, "task-a", Some(true)),
+        RunningPodDecision::Failed("boom".to_string())
+    );
+    assert_eq!(
+        evaluate_running_pod(&failed_pod, "task-a", None),
+        RunningPodDecision::Failed("boom".to_string())
+    );
+}
+
+#[test]
+fn evaluate_running_pod_handles_timeout_termination_and_reassignment() {
+    let running_pod = pod(true, true, false);
+    assert_eq!(
+        evaluate_running_pod(&running_pod, "task-a", Some(true)),
+        RunningPodDecision::TimedOut
+    );
+    assert_eq!(
+        evaluate_running_pod(&running_pod, "task-a", Some(false)),
+        RunningPodDecision::StillRunning
+    );
+    assert_eq!(
+        evaluate_running_pod(&running_pod, "task-a", None),
+        RunningPodDecision::StillRunning
+    );
+
+    let mut terminated_pod = pod(false, true, false);
+    terminated_pod.status.as_mut().unwrap().phase = Some("Failed".to_string());
+    assert_eq!(
+        evaluate_running_pod(&terminated_pod, "task-a", Some(false)),
+        RunningPodDecision::PodTerminated("Failed".to_string())
+    );
+
+    let mut unknown_pod = pod(false, true, false);
+    unknown_pod.status.as_mut().unwrap().phase = Some("Unknown".to_string());
+    assert_eq!(
+        evaluate_running_pod(&unknown_pod, "task-a", Some(false)),
+        RunningPodDecision::PodTerminated("Unknown".to_string())
+    );
+
+    let mut reassigned_pod = pod(true, true, false);
+    let annotations = reassigned_pod.metadata.annotations.as_mut().unwrap();
+    annotations.insert(
+        "hiveplane.dev/assigned-task".to_string(),
+        "task-b".to_string(),
+    );
+    annotations.insert(
+        "hiveplane.dev/task-result".to_string(),
+        "succeeded".to_string(),
+    );
+    assert_eq!(
+        evaluate_running_pod(&reassigned_pod, "task-a", Some(true)),
+        RunningPodDecision::TimedOut
+    );
+}
+
+#[test]
+fn is_task_timed_out_evaluates_elapsed_time_and_invalid_timestamps() {
+    let task = make_task("task-a"); // timeout: 10m = 600s
+    let status = AgentTaskStatus {
+        start_time: Some("1000".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        is_task_timed_out(&task, "task-a", &status, 1600),
+        Some(false)
+    );
+    assert_eq!(
+        is_task_timed_out(&task, "task-a", &status, 1601),
+        Some(true)
+    );
+
+    let bad_status = AgentTaskStatus {
+        start_time: Some("not-a-timestamp".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(is_task_timed_out(&task, "task-a", &bad_status, 2000), None);
 }

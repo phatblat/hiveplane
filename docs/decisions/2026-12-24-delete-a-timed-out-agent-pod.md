@@ -38,3 +38,11 @@ The pod is the only place the timed-out work runs, and the operator cannot stop 
 - **A cancellation contract. Rejected.** The result annotation would carry the task name and attempt, and the agent must honour a cancel signal. The pod stays busy until the agent cooperates, so a hung agent is never freed, and every agent runtime has to implement the contract.
 - **Clean the annotations and reuse the pod. Rejected.** A late result from the timed-out attempt could be read as the result of a later task.
 - **Keep the previous-pod check. Rejected.** It cannot trigger today, and the pod that ran the attempt is deleted anyway.
+
+## References
+
+- [2026-12-24-harden-task-timeout-pod-deletion-and-duration-validation](./2026-12-24-harden-task-timeout-pod-deletion-and-duration-validation.md) — adds delete preconditions, overflow/zero duration rejection, and result-before-timeout precedence.
+
+## Errata
+
+- 2026-12-24: Extended by [2026-12-24-harden-task-timeout-pod-deletion-and-duration-validation](./2026-12-24-harden-task-timeout-pod-deletion-and-duration-validation.md). The decision is unchanged.

@@ -7,12 +7,12 @@ use hiveplane_core::types::task::{AgentTask, AgentTaskStatus, TaskPhase};
 use hiveplane_history::{DEFAULT_MAX_CONTEXT_TOKENS, truncate_messages};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
-use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::watcher;
 use kube::{Api, Client, Resource, ResourceExt};
 use std::collections::BTreeMap;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::context::{Context, ProxySettings};
 use crate::ctrl_client::CtrlClient;
@@ -370,9 +370,73 @@ async fn reconcile_pending(
     Ok(Action::requeue(Duration::from_secs(5)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RunningPodDecision {
+    Succeeded,
+    Failed(String),
+    TimedOut,
+    PodTerminated(String),
+    StillRunning,
+}
+
+fn is_task_timed_out(
+    task: &AgentTask,
+    name: &str,
+    status: &AgentTaskStatus,
+    now: u64,
+) -> Option<bool> {
+    let Some(timeout_str) = &task.spec.timeout else {
+        return Some(false);
+    };
+    let (Some(start_str), Some(timeout)) = (&status.start_time, parse_duration(timeout_str)) else {
+        return Some(false);
+    };
+    let start = parse_task_unix_seconds(name, "start_time", start_str)?;
+    Some(now.saturating_sub(start) > timeout.as_secs())
+}
+
+fn evaluate_running_pod(
+    pod: &Pod,
+    task_name: &str,
+    timeout_exceeded: Option<bool>,
+) -> RunningPodDecision {
+    if pod_is_assigned_to(pod, task_name) {
+        let annotations = pod.metadata.annotations.as_ref();
+        match annotations
+            .and_then(|a| a.get("hiveplane.dev/task-result"))
+            .map(String::as_str)
+        {
+            Some("succeeded") => return RunningPodDecision::Succeeded,
+            Some("failed") => {
+                let msg = annotations
+                    .and_then(|a| a.get("hiveplane.dev/task-error"))
+                    .cloned()
+                    .unwrap_or_else(|| "Agent reported failure".to_string());
+                return RunningPodDecision::Failed(msg);
+            }
+            _ => {}
+        }
+    }
+
+    if timeout_exceeded == Some(true) {
+        return RunningPodDecision::TimedOut;
+    }
+
+    let pod_phase = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.as_deref())
+        .unwrap_or("");
+    if pod_phase == "Failed" || pod_phase == "Unknown" {
+        return RunningPodDecision::PodTerminated(pod_phase.to_string());
+    }
+
+    RunningPodDecision::StillRunning
+}
+
 /// Handle a task in the Running state:
-/// 1. Check for timeout
-/// 2. Check the assigned pod for a completion annotation
+/// 1. Check the assigned pod for a completion annotation
+/// 2. Check for timeout or pod termination
 /// 3. On completion, handle success/failure/retry
 async fn reconcile_running(
     task: &AgentTask,
@@ -387,38 +451,25 @@ async fn reconcile_running(
     let history_config =
         load_agent_history_config(&ctx.client, namespace, &task.spec.agent_ref, name).await;
 
-    // Check timeout
-    if let Some(timeout_str) = &task.spec.timeout
-        && let (Some(start_str), Some(timeout)) = (&status.start_time, parse_duration(timeout_str))
-    {
-        let Some(start) = parse_task_unix_seconds(name, "start_time", start_str) else {
-            return Ok(Action::requeue(Duration::from_secs(5)));
-        };
-        if unix_now().saturating_sub(start) > timeout.as_secs() {
-            if let Some(pod_name) = &status.assigned_pod {
-                warn!(task = %name, pod = %pod_name, "task timed out; deleting its pod");
-                let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
-                delete_task_pod(&pods, pod_name, name).await?;
-            } else {
-                warn!(task = %name, "task timed out");
-            }
-            return handle_failure(
-                task,
-                name,
-                tasks_api,
-                "Timed out",
-                &status,
-                history_config.as_ref(),
-                &ctx.client,
-            )
-            .await;
-        }
-    }
+    let timeout_exceeded = is_task_timed_out(task, name, &status, unix_now());
 
     // Check if the assigned pod still exists and has a result
     let pod_name = match &status.assigned_pod {
         Some(p) => p.clone(),
         None => {
+            if timeout_exceeded == Some(true) {
+                warn!(task = %name, "task timed out");
+                return handle_failure(
+                    task,
+                    name,
+                    tasks_api,
+                    "Timed out",
+                    &status,
+                    history_config.as_ref(),
+                    &ctx.client,
+                )
+                .await;
+            }
             // No assigned pod — shouldn't happen, reset to Pending
             warn!(task = %name, "running task has no assigned pod, resetting");
             patch_task_status(
@@ -435,71 +486,69 @@ async fn reconcile_running(
 
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), namespace);
     match pods.get(&pod_name).await {
-        Ok(pod) => {
-            let annotations = pod.metadata.annotations.as_ref();
+        Ok(pod) => match evaluate_running_pod(&pod, name, timeout_exceeded) {
+            RunningPodDecision::Succeeded => {
+                info!(task = %name, "task succeeded");
 
-            // Check for result annotation set by the agent
-            let result = annotations.and_then(|a| a.get("hiveplane.dev/task-result"));
-            match result.map(|s| s.as_str()) {
-                Some("succeeded") => {
-                    info!(task = %name, "task succeeded");
-
-                    cleanup_pod_annotations(&pods, &pod_name).await?;
-                    let now = unix_now().to_string();
-                    // Terminal metrics are backfilled by reconcile_terminal from
-                    // history summaries after the task transitions to terminal.
-                    let status_patch = build_terminal_status_patch(TerminalStatusPatchArgs {
-                        phase: TaskPhase::Succeeded,
-                        message: "Task completed successfully".to_string(),
-                        assigned_pod: Some(pod_name),
-                        attempts: status.attempts,
-                        start_time: status.start_time.clone(),
-                        completion_time: now,
-                        history_ref: status.history_ref.clone(),
-                        history_summary: None,
-                    });
-                    tasks_api
-                        .patch_status(
-                            name,
-                            &PatchParams::apply("hiveplane-operator"),
-                            &Patch::Merge(status_patch),
-                        )
-                        .await?;
-                    // Requeue quickly so reconcile_terminal can backfill metrics from history.
-                    return Ok(Action::requeue(Duration::from_secs(2)));
-                }
-                Some("failed") => {
-                    let msg = annotations
-                        .and_then(|a| a.get("hiveplane.dev/task-error"))
-                        .cloned()
-                        .unwrap_or_else(|| "Agent reported failure".to_string());
-                    warn!(task = %name, error = %msg, "task failed");
-                    cleanup_pod_annotations(&pods, &pod_name).await?;
-                    return handle_failure(
-                        task,
+                cleanup_pod_annotations(&pods, &pod_name).await?;
+                let now = unix_now().to_string();
+                // Terminal metrics are backfilled by reconcile_terminal from
+                // history summaries after the task transitions to terminal.
+                let status_patch = build_terminal_status_patch(TerminalStatusPatchArgs {
+                    phase: TaskPhase::Succeeded,
+                    message: "Task completed successfully".to_string(),
+                    assigned_pod: Some(pod_name),
+                    attempts: status.attempts,
+                    start_time: status.start_time.clone(),
+                    completion_time: now,
+                    history_ref: status.history_ref.clone(),
+                    history_summary: None,
+                });
+                tasks_api
+                    .patch_status(
                         name,
-                        tasks_api,
-                        &msg,
-                        &status,
-                        history_config.as_ref(),
-                        &ctx.client,
+                        &PatchParams::apply("hiveplane-operator"),
+                        &Patch::Merge(status_patch),
                     )
-                    .await;
-                }
-                _ => {
-                    // Still running, check again soon
-                }
+                    .await?;
+                // Requeue quickly so reconcile_terminal can backfill metrics from history.
+                return Ok(Action::requeue(Duration::from_secs(2)));
             }
-
-            // Check if the pod itself died
-            let pod_phase = pod
-                .status
-                .as_ref()
-                .and_then(|s| s.phase.as_deref())
-                .unwrap_or("");
-            if pod_phase == "Failed" || pod_phase == "Unknown" {
+            RunningPodDecision::Failed(msg) => {
+                warn!(task = %name, error = %msg, "task failed");
+                cleanup_pod_annotations(&pods, &pod_name).await?;
+                return handle_failure(
+                    task,
+                    name,
+                    tasks_api,
+                    &msg,
+                    &status,
+                    history_config.as_ref(),
+                    &ctx.client,
+                )
+                .await;
+            }
+            RunningPodDecision::TimedOut => {
+                warn!(task = %name, pod = %pod_name, "task timed out; deleting its pod");
+                if delete_task_pod(&pods, &pod, name).await? == DeletePodOutcome::Conflict {
+                    return Ok(Action::requeue(Duration::from_secs(1)));
+                }
+                return handle_failure(
+                    task,
+                    name,
+                    tasks_api,
+                    "Timed out",
+                    &status,
+                    history_config.as_ref(),
+                    &ctx.client,
+                )
+                .await;
+            }
+            RunningPodDecision::PodTerminated(pod_phase) => {
                 warn!(task = %name, pod_phase = %pod_phase, "assigned pod is no longer running");
-                delete_task_pod(&pods, &pod_name, name).await?;
+                if delete_task_pod(&pods, &pod, name).await? == DeletePodOutcome::Conflict {
+                    return Ok(Action::requeue(Duration::from_secs(1)));
+                }
                 return handle_failure(
                     task,
                     name,
@@ -511,14 +560,23 @@ async fn reconcile_running(
                 )
                 .await;
             }
-        }
+            RunningPodDecision::StillRunning => {
+                // Still running, check again soon
+            }
+        },
         Err(kube::Error::Api(resp)) if resp.code == 404 => {
-            warn!(task = %name, pod = %pod_name, "assigned pod was deleted");
+            let reason = if timeout_exceeded == Some(true) {
+                warn!(task = %name, pod = %pod_name, "task timed out and assigned pod was already deleted");
+                "Timed out"
+            } else {
+                warn!(task = %name, pod = %pod_name, "assigned pod was deleted");
+                "Pod was deleted"
+            };
             return handle_failure(
                 task,
                 name,
                 tasks_api,
-                "Pod was deleted",
+                reason,
                 &status,
                 history_config.as_ref(),
                 &ctx.client,
@@ -1024,18 +1082,62 @@ fn pod_is_assigned_to(pod: &Pod, task_name: &str) -> bool {
         .is_some_and(|assigned| assigned == task_name)
 }
 
-/// Delete a task's pod so its Deployment replaces it. A pod already gone, or since given to
-/// another task, is left alone.
-async fn delete_task_pod(pods: &Api<Pod>, pod_name: &str, task_name: &str) -> Result<()> {
-    match pods.get(pod_name).await {
-        Ok(pod) if pod_is_assigned_to(&pod, task_name) => {}
-        Ok(_) => return Ok(()),
-        Err(kube::Error::Api(resp)) if resp.code == 404 => return Ok(()),
-        Err(e) => return Err(e.into()),
+fn delete_params_for_pod(pod: &Pod) -> DeleteParams {
+    let uid = pod.metadata.uid.clone();
+    let resource_version = pod.metadata.resource_version.clone();
+    let preconditions = if uid.is_some() || resource_version.is_some() {
+        Some(Preconditions {
+            uid,
+            resource_version,
+        })
+    } else {
+        None
+    };
+    DeleteParams {
+        preconditions,
+        ..Default::default()
     }
-    match pods.delete(pod_name, &DeleteParams::default()).await {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(()),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeletePodOutcome {
+    /// Pod was deleted, was already gone (404), or is no longer assigned to this task.
+    DeletedOrGone,
+    /// Pod changed concurrently (409/412); caller should requeue and re-inspect the pod.
+    Conflict,
+}
+
+fn classify_delete_error_status(code: u16) -> Option<DeletePodOutcome> {
+    match code {
+        404 => Some(DeletePodOutcome::DeletedOrGone),
+        409 | 412 => Some(DeletePodOutcome::Conflict),
+        _ => None,
+    }
+}
+
+/// Delete a task's pod so its Deployment replaces it. A pod already gone or since given
+/// to another task returns `DeletedOrGone`; a concurrent modification (`409`/`412`)
+/// returns `Conflict` so the caller requeues and re-inspects the pod before failing the task.
+async fn delete_task_pod(pods: &Api<Pod>, pod: &Pod, task_name: &str) -> Result<DeletePodOutcome> {
+    if !pod_is_assigned_to(pod, task_name) {
+        return Ok(DeletePodOutcome::DeletedOrGone);
+    }
+    let pod_name = pod.name_any();
+    match pods.delete(&pod_name, &delete_params_for_pod(pod)).await {
+        Ok(_) => Ok(DeletePodOutcome::DeletedOrGone),
+        Err(kube::Error::Api(resp)) => match classify_delete_error_status(resp.code) {
+            Some(DeletePodOutcome::DeletedOrGone) => Ok(DeletePodOutcome::DeletedOrGone),
+            Some(DeletePodOutcome::Conflict) => {
+                debug!(
+                    task = %task_name,
+                    pod = %pod_name,
+                    status_code = resp.code,
+                    "pod changed concurrently; requeuing to re-inspect before failing task"
+                );
+                Ok(DeletePodOutcome::Conflict)
+            }
+            None => Err(kube::Error::Api(resp).into()),
+        },
         Err(e) => Err(e.into()),
     }
 }
@@ -1103,26 +1205,21 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-/// Parse a human-readable duration string like "10m", "1h", "30s", "7d".
+/// Parse a positive human-readable duration string like "10m", "1h", "30s", "7d".
 pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim();
-    if let Some(rest) = s.strip_suffix('s') {
-        rest.parse::<u64>().ok().map(Duration::from_secs)
-    } else if let Some(rest) = s.strip_suffix('m') {
-        rest.parse::<u64>()
-            .ok()
-            .map(|m| Duration::from_secs(m * 60))
-    } else if let Some(rest) = s.strip_suffix('h') {
-        rest.parse::<u64>()
-            .ok()
-            .map(|h| Duration::from_secs(h * 3600))
-    } else if let Some(rest) = s.strip_suffix('d') {
-        rest.parse::<u64>()
-            .ok()
-            .map(|d| Duration::from_secs(d * 86400))
-    } else {
-        None
+    let (rest, multiplier) = match s.chars().next_back()? {
+        's' => (s.strip_suffix('s')?, 1u64),
+        'm' => (s.strip_suffix('m')?, 60u64),
+        'h' => (s.strip_suffix('h')?, 3600u64),
+        'd' => (s.strip_suffix('d')?, 86_400u64),
+        _ => return None,
+    };
+    let value = rest.parse::<u64>().ok()?;
+    if value == 0 {
+        return None;
     }
+    value.checked_mul(multiplier).map(Duration::from_secs)
 }
 
 fn error_policy(task: Arc<AgentTask>, err: &Error, _ctx: Arc<Context>) -> Action {
