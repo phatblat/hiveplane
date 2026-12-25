@@ -14,7 +14,7 @@ This decision extends [2026-12-24-make-agent-budgets-hold](./2026-12-24-make-age
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
