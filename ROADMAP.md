@@ -6,4 +6,3 @@ What's next, in order. Each item's description is its own file under [docs/backl
 - [Run persistent proxy Deployment and Service per Agent](docs/backlog/run-persistent-proxy-deployment-and-service-per-agent.md)
 - [Authenticate and attribute task pods in proxy](docs/backlog/authenticate-and-attribute-task-pods-in-proxy.md)
 - [Spawn and purge ephemeral task Pods](docs/backlog/spawn-and-purge-ephemeral-task-pods.md)
-- [Build reference ephemeral omp agent runner](docs/backlog/build-reference-ephemeral-omp-agent-runner.md)

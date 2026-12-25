@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - `just chart-test`, which checks the chart renders the invariants the fork relies on.
 - The chart value `proxy.pricing`, which adds or overrides model prices in every proxy (`HIVEPLANE_PRICING_JSON`).
 - `spec.budget.throttleRequestsPerMinute` on an Agent (optional, minimum `1`, default `1`), configuring the proxy-side request rate limit enforced while an Agent with `action: throttle` is over budget (`2026-12-25-implement-the-throttle-budget-action`).
+- `OMP_PROXY_URL` (`http://localhost:9099/omp`) injected into agent containers, Helm value `sandbox.apiServerEndpoints` (`HIVEPLANE_APISERVER_EGRESS_TARGETS`) + `KUBERNETES_SERVICE_HOST:PORT` TCP egress rules in sandbox `NetworkPolicy` resources, and the reference long-running `omp` agent runner in `examples/omp-agent/` (`2026-12-24-run-shared-omp-auth-gateway-and-broker`).
 
 ### Changed
 
