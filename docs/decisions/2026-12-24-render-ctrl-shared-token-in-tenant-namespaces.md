@@ -6,7 +6,7 @@ When `ctrl.sharedToken` is set in the Helm chart, `deploy/helm/hiveplane/templat
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
