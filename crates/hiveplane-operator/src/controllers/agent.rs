@@ -328,7 +328,7 @@ fn deployment_name(agent_name: &str) -> String {
 
 /// Environment prefix the proxy reads for a provider's key and base URL
 /// (`crates/hiveplane-proxy/src/config.rs`). Ollama takes neither.
-fn provider_env_prefix(provider: &Provider) -> Option<&'static str> {
+pub(crate) fn provider_env_prefix(provider: &Provider) -> Option<&'static str> {
     match provider {
         Provider::OpenAI => Some("OPENAI"),
         Provider::Anthropic => Some("ANTHROPIC"),
