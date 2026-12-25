@@ -54,3 +54,11 @@ Enforcement has to be re-evaluated whenever either input changes, which is why c
 - **Count an unpriced model at a default price. Rejected.** It miscounts silently in either direction.
 - **ctrl pushes the price table over the stream. Not chosen.** It needs a proto change and a ctrl restart for each price edit.
 - **Defer multi-replica budgets. Rejected.** An Agent scaled past one replica would stay unmetered beyond the first pod.
+
+## References
+
+- [2026-12-24-close-model-parsing-and-pricing-gate-bypasses](./2026-12-24-close-model-parsing-and-pricing-gate-bypasses.md) — closes provider-field shadowing, malformed/duplicate JSON bypasses, and non-GET empty-body `/omp` exemptions.
+
+## Errata
+
+- 2026-12-24: Extended by [2026-12-24-close-model-parsing-and-pricing-gate-bypasses](./2026-12-24-close-model-parsing-and-pricing-gate-bypasses.md).
