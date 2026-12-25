@@ -51,6 +51,7 @@ fn agent_spec_roundtrip_uses_template() {
             max_tokens_per_hour: Some(10_000),
             max_cost_per_day: Some(5.0),
             action: Some(BudgetAction::Pause),
+            throttle_requests_per_minute: None,
             allowed_models: Some(vec!["gpt-4o-mini".to_string()]),
             fail_mode: None,
         }),
@@ -166,4 +167,31 @@ fn agent_crd_metadata_stays_stable() {
     let crd = Agent::crd();
     let json = serde_json::to_value(&crd).expect("crd should serialize");
     assert_eq!(json["spec"]["names"]["shortNames"][0], "ag");
+}
+
+#[test]
+fn budget_config_serializes_and_deserializes_throttle_requests_per_minute() {
+    let config = BudgetConfig {
+        max_tokens_per_hour: Some(1_000),
+        max_cost_per_day: None,
+        action: Some(BudgetAction::Throttle),
+        throttle_requests_per_minute: Some(5),
+        allowed_models: None,
+        fail_mode: None,
+    };
+    let serialized = serde_json::to_value(&config).expect("budget config should serialize");
+    assert_eq!(serialized["action"], "throttle");
+    assert_eq!(serialized["throttleRequestsPerMinute"], 5);
+
+    let parsed: BudgetConfig =
+        serde_json::from_value(serialized).expect("budget config should deserialize");
+    assert_eq!(parsed, config);
+
+    let omitted: BudgetConfig = serde_json::from_value(json!({
+        "action": "throttle",
+        "maxTokensPerHour": 500
+    }))
+    .expect("budget config without throttleRequestsPerMinute should deserialize");
+    assert_eq!(omitted.action, Some(BudgetAction::Throttle));
+    assert_eq!(omitted.throttle_requests_per_minute, None);
 }

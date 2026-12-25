@@ -19,6 +19,7 @@ use hiveplane_grpc::agent_stream_v1::MeteringEvent;
 use hiveplane_proxy::{
     config::Config,
     ctrl_stream_client::CachedEnforcementState,
+    enforcement::ThrottleLimiter,
     metering::PriceTable,
     metrics_server::ProxyMetrics,
     recovery::{RecoveryContext, RecoveryMessage, RecoveryMode},
@@ -55,6 +56,7 @@ async fn build_app_state(config: Config, enforcement: CachedEnforcementState) ->
         metering_event_tx,
         task_runtime: Arc::new(TaskRuntime::from_config(config).unwrap()),
         price_table: Arc::new(PriceTable::embedded()),
+        throttle_limiter: Arc::new(ThrottleLimiter::new()),
     })
 }
 
@@ -107,6 +109,7 @@ async fn spawn_proxy_with_runtime(
         metering_event_tx,
         task_runtime,
         price_table: Arc::new(PriceTable::embedded()),
+        throttle_limiter: Arc::new(ThrottleLimiter::new()),
     });
     let app = build_router(Arc::clone(&state));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1696,4 +1699,181 @@ async fn omp_empty_body_allowlist_exemption_applies_only_to_get() {
     assert_eq!(get_resp.status(), 200);
 
     gateway.verify().await;
+}
+
+#[tokio::test]
+async fn throttle_rate_limit_allows_first_request_and_rejects_immediate_second() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"choices":[]}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let enforcement = CachedEnforcementState {
+        throttle_requests_per_minute: 1,
+        ..allow_all_enforcement()
+    };
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+    let client = reqwest::Client::new();
+
+    let first = client
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+
+    let second = client
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 429);
+    let retry_after: u64 = second
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .expect("throttled response must include retry-after")
+        .parse()
+        .expect("retry-after must be an integer");
+    assert!((1..=60).contains(&retry_after));
+    let body = second.text().await.unwrap();
+    assert!(body.contains("budget throttled"), "{body}");
+
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn disallowed_model_rejection_does_not_consume_throttle_slot() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"choices":[]}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let enforcement = CachedEnforcementState {
+        allowed_models: vec!["gpt-4o".into()],
+        throttle_requests_per_minute: 1,
+        ..allow_all_enforcement()
+    };
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+    let client = reqwest::Client::new();
+
+    let disallowed = client
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4-turbo","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disallowed.status(), 429);
+    let disallowed_body = disallowed.text().await.unwrap();
+    assert!(
+        disallowed_body.contains("model not allowed"),
+        "{disallowed_body}"
+    );
+
+    let allowed = client
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+
+    let throttled = client
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+    let throttled_body = throttled.text().await.unwrap();
+    assert!(
+        throttled_body.contains("budget throttled"),
+        "{throttled_body}"
+    );
+
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn omp_model_discovery_get_does_not_consume_throttle_slot() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pi/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"models":[]}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/pi/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let enforcement = CachedEnforcementState {
+        throttle_requests_per_minute: 1,
+        ..allow_all_enforcement()
+    };
+    let config = Config {
+        omp_gateway_base_url: Some(mock.uri()),
+        omp_gateway_api_key: Some("omp-client-token".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+    let client = reqwest::Client::new();
+
+    // Bodyless GET model discovery must pass without burning the 1-RPM throttle slot.
+    let discovery = client
+        .get(format!("{base}/omp/v1/pi/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(discovery.status(), 200);
+
+    // First actual turn succeeds.
+    let turn_1 = client
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("content-type", "application/json")
+        .body(r#"{"modelId":"anthropic/claude-sonnet-5","context":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn_1.status(), 200);
+
+    // Immediate second turn hits the 1-RPM throttle limit.
+    let turn_2 = client
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("content-type", "application/json")
+        .body(r#"{"modelId":"anthropic/claude-sonnet-5","context":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn_2.status(), 429);
+    let body = turn_2.text().await.unwrap();
+    assert!(body.contains("budget throttled"), "{body}");
+
+    mock.verify().await;
 }

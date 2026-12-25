@@ -307,6 +307,7 @@ fn apply_budget_action_pauses_only_when_exceeded() {
         max_tokens_per_hour: Some(100),
         max_cost_per_day: None,
         action: Some(BudgetAction::Pause),
+        throttle_requests_per_minute: None,
         allowed_models: None,
         fail_mode: None,
     });
@@ -322,6 +323,31 @@ fn apply_budget_action_pauses_only_when_exceeded() {
         ..Default::default()
     });
     assert_eq!(apply_budget_action(&agent, 3), 3);
+}
+
+#[test]
+fn apply_budget_action_keeps_replicas_for_throttle_and_alert_when_exceeded() {
+    for action in [BudgetAction::Throttle, BudgetAction::Alert] {
+        let mut agent = make_agent("agent-keep");
+        agent.spec.budget = Some(BudgetConfig {
+            max_tokens_per_hour: Some(100),
+            max_cost_per_day: None,
+            action: Some(action.clone()),
+            throttle_requests_per_minute: Some(3),
+            allowed_models: None,
+            fail_mode: None,
+        });
+        agent.status = Some(AgentStatus {
+            budget_status: Some(BudgetStatusValue::Exceeded),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            apply_budget_action(&agent, 3),
+            3,
+            "expected {action:?} to keep replicas when exceeded"
+        );
+    }
 }
 
 #[test]
@@ -362,6 +388,7 @@ fn build_agent_status_patch_projects_ctrl_usage_fields() {
         max_tokens_per_hour: Some(100),
         max_cost_per_day: Some(0.5),
         action: None,
+        throttle_requests_per_minute: None,
         allowed_models: None,
         fail_mode: None,
     });
@@ -417,6 +444,7 @@ fn agent_with_allowed_models(models: Vec<String>) -> Agent {
         max_tokens_per_hour: None,
         max_cost_per_day: None,
         action: None,
+        throttle_requests_per_minute: None,
         allowed_models: Some(models),
         fail_mode: None,
     });
@@ -492,6 +520,7 @@ fn ctrl_payload_maps_budget_spec() {
         max_tokens_per_hour: Some(5_000),
         max_cost_per_day: Some(10.0),
         action: Some(BudgetAction::Alert),
+        throttle_requests_per_minute: None,
         allowed_models: Some(vec!["gpt-4o".into()]),
         fail_mode: None,
     });
@@ -500,11 +529,29 @@ fn ctrl_payload_maps_budget_spec() {
     assert_eq!(budget.max_tokens_per_hour, Some(5_000));
     assert_eq!(budget.max_cost_per_day, Some(10.0));
     assert_eq!(budget.action.as_deref(), Some("alert"));
+    assert_eq!(budget.throttle_requests_per_minute, None);
     assert_eq!(
         payload.allowed_models.as_deref(),
         Some(["gpt-4o".to_string()].as_slice())
     );
     assert_eq!(payload.fail_mode.as_deref(), Some("open"));
+}
+
+#[test]
+fn ctrl_payload_forwards_throttle_action_and_rpm() {
+    let mut agent = make_agent("p-throttle");
+    agent.spec.budget = Some(BudgetConfig {
+        max_tokens_per_hour: Some(1_000),
+        max_cost_per_day: None,
+        action: Some(BudgetAction::Throttle),
+        throttle_requests_per_minute: Some(5),
+        allowed_models: None,
+        fail_mode: None,
+    });
+    let payload = build_ctrl_payload(&agent, FailMode::Open);
+    let budget = payload.budget.expect("budget should be present");
+    assert_eq!(budget.action.as_deref(), Some("throttle"));
+    assert_eq!(budget.throttle_requests_per_minute, Some(5));
 }
 fn proxy_env_of(agent: &Agent) -> Vec<EnvVar> {
     let dep = build_deployment(agent, "default", 1, &proxy_settings(), None)
@@ -633,6 +680,7 @@ fn agent_fail_mode_overrides_the_operator_default() {
         max_tokens_per_hour: None,
         max_cost_per_day: None,
         action: None,
+        throttle_requests_per_minute: None,
         allowed_models: None,
         fail_mode: Some(FailMode::Closed),
     });

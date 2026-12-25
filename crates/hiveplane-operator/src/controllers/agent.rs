@@ -122,7 +122,7 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
         desired_replicas
     };
 
-    // Apply budget action: Pause scales to 0 when budget is exceeded, Alert keeps replicas
+    // Apply budget action: Pause scales to 0 when budget is exceeded; Alert and Throttle keep replicas
     let desired_replicas = apply_budget_action(agent, desired_replicas);
 
     // Build the Deployment for this agent
@@ -360,8 +360,9 @@ fn secret_env_var(name: &str, secret_name: &str, key: &str) -> EnvVar {
 }
 
 /// Override desired replicas based on budget status reported by the proxy.
-/// Pause: scale to 0 when exceeded (reject all new work).
-/// Alert: keep replicas, log warning (proxy handles per-request enforcement).
+/// Pause (default): scale to 0 when exceeded (reject all new work).
+/// Alert: keep replicas, log warning (never blocks traffic).
+/// Throttle: keep replicas, log warning (proxy enforces sliding-window rate limit).
 fn apply_budget_action(agent: &Agent, computed_replicas: i32) -> i32 {
     let budget_exceeded = agent
         .status
@@ -379,7 +380,14 @@ fn apply_budget_action(agent: &Agent, computed_replicas: i32) -> i32 {
             warn!(agent = %agent.name_any(), "budget exceeded — alert mode, keeping replicas");
             computed_replicas
         }
-        // Pause is the default action; Throttle not implemented (v2)
+        Some(BudgetAction::Throttle) => {
+            warn!(
+                agent = %agent.name_any(),
+                "budget exceeded — throttle mode, keeping replicas (proxy enforces rate limit)"
+            );
+            computed_replicas
+        }
+        // Pause is the default action
         _ => {
             warn!(agent = %agent.name_any(), "budget exceeded — pausing agent (replicas -> 0)");
             0
@@ -441,6 +449,7 @@ fn build_ctrl_payload(
             }
             .to_string()
         }),
+        throttle_requests_per_minute: b.throttle_requests_per_minute,
     });
     let allowed_models = agent
         .spec

@@ -34,24 +34,32 @@ pub fn validate_agent(spec: &AgentSpec) -> Vec<String> {
         errors.push("spec.historyConfig.root: required when recoveryMode is resume".to_string());
     }
 
-    if let Some(budget) = &spec.budget
-        && let Some(models) = &budget.allowed_models
-    {
-        for (i, model) in models.iter().enumerate() {
-            if model.trim().is_empty() {
-                errors.push(format!("spec.budget.allowedModels[{i}]: must not be empty"));
-                continue;
-            }
-            if model.trim() != model || model.chars().any(char::is_whitespace) {
-                errors.push(format!(
-                    "spec.budget.allowedModels[{i}]: must not contain leading, trailing, or embedded whitespace"
-                ));
-                continue;
-            }
-            if model.chars().any(char::is_control) {
-                errors.push(format!(
-                    "spec.budget.allowedModels[{i}]: must not contain control characters"
-                ));
+    if let Some(budget) = &spec.budget {
+        if let Some(rpm) = budget.throttle_requests_per_minute
+            && !(1..=hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE).contains(&rpm)
+        {
+            errors.push(format!(
+                "spec.budget.throttleRequestsPerMinute: must be between 1 and {}",
+                hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE
+            ));
+        }
+        if let Some(models) = &budget.allowed_models {
+            for (i, model) in models.iter().enumerate() {
+                if model.trim().is_empty() {
+                    errors.push(format!("spec.budget.allowedModels[{i}]: must not be empty"));
+                    continue;
+                }
+                if model.trim() != model || model.chars().any(char::is_whitespace) {
+                    errors.push(format!(
+                        "spec.budget.allowedModels[{i}]: must not contain leading, trailing, or embedded whitespace"
+                    ));
+                    continue;
+                }
+                if model.chars().any(char::is_control) {
+                    errors.push(format!(
+                        "spec.budget.allowedModels[{i}]: must not contain control characters"
+                    ));
+                }
             }
         }
     }
@@ -248,6 +256,7 @@ mod tests {
             max_tokens_per_hour: None,
             max_cost_per_day: None,
             action: None,
+            throttle_requests_per_minute: None,
             allowed_models: Some(vec!["anthropic/claude-sonnet-5".to_string()]),
             fail_mode: None,
         });
@@ -275,6 +284,7 @@ mod tests {
             max_tokens_per_hour: None,
             max_cost_per_day: None,
             action: None,
+            throttle_requests_per_minute: None,
             allowed_models: Some(vec!["gpt-4o".to_string(), "".to_string()]),
             fail_mode: None,
         });
@@ -303,6 +313,7 @@ mod tests {
             max_tokens_per_hour: None,
             max_cost_per_day: None,
             action: None,
+            throttle_requests_per_minute: None,
             allowed_models: Some(vec![" gpt-4o".to_string()]),
             fail_mode: None,
         });
@@ -338,6 +349,7 @@ mod tests {
                 max_tokens_per_hour: None,
                 max_cost_per_day: None,
                 action: None,
+                throttle_requests_per_minute: None,
                 allowed_models: Some(vec![model_name.to_string()]),
                 fail_mode: None,
             });
@@ -357,6 +369,7 @@ mod tests {
                 max_tokens_per_hour: None,
                 max_cost_per_day: None,
                 action: None,
+                throttle_requests_per_minute: None,
                 allowed_models: Some(vec![bad_model.to_string()]),
                 fail_mode: None,
             });
@@ -632,6 +645,53 @@ mod tests {
             assert_eq!(approval_errors.len(), 1, "expected 1 error for `{bad}`");
             assert!(approval_errors[0].starts_with("spec.approval.timeout:"));
             assert!(approval_errors[0].contains("positive whole number"));
+        }
+    }
+
+    #[test]
+    fn throttle_requests_per_minute_bounds_are_enforced() {
+        for invalid_rpm in [
+            0,
+            hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE + 1,
+        ] {
+            let mut invalid_spec = minimal_agent_spec("img:v1");
+            invalid_spec.budget = Some(BudgetConfig {
+                max_tokens_per_hour: Some(1_000),
+                max_cost_per_day: None,
+                action: Some(hiveplane_core::types::agent::BudgetAction::Throttle),
+                throttle_requests_per_minute: Some(invalid_rpm),
+                allowed_models: None,
+                fail_mode: None,
+            });
+            assert_eq!(
+                validate_agent(&invalid_spec),
+                vec![format!(
+                    "spec.budget.throttleRequestsPerMinute: must be between 1 and {}",
+                    hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE
+                )],
+                "expected throttle_requests_per_minute={invalid_rpm} to fail"
+            );
+        }
+
+        for valid_rpm in [
+            Some(1),
+            Some(5),
+            Some(hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE),
+            None,
+        ] {
+            let mut valid_spec = minimal_agent_spec("img:v1");
+            valid_spec.budget = Some(BudgetConfig {
+                max_tokens_per_hour: Some(1_000),
+                max_cost_per_day: None,
+                action: Some(hiveplane_core::types::agent::BudgetAction::Throttle),
+                throttle_requests_per_minute: valid_rpm,
+                allowed_models: None,
+                fail_mode: None,
+            });
+            assert!(
+                validate_agent(&valid_spec).is_empty(),
+                "expected throttle_requests_per_minute={valid_rpm:?} to pass"
+            );
         }
     }
 }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crate::{
     config::Config,
     ctrl_stream_client::CachedEnforcementState,
+    enforcement::ThrottleLimiter,
     error::ProxyError,
     forward::forward_request,
     metering::PriceTable,
@@ -31,6 +32,8 @@ pub struct AppState {
     pub task_runtime: Arc<TaskRuntime>,
     /// Model prices: the embedded table overlaid with `HIVEPLANE_PRICING_JSON`.
     pub price_table: Arc<PriceTable>,
+    /// Sliding-window limiter enforcing `throttle_requests_per_minute` when over budget.
+    pub throttle_limiter: Arc<ThrottleLimiter>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -173,6 +176,7 @@ mod tests {
             metering_event_tx: make_test_metering_tx(),
             task_runtime: Arc::new(TaskRuntime::from_config(config).unwrap()),
             price_table: Arc::new(PriceTable::embedded()),
+            throttle_limiter: Arc::new(ThrottleLimiter::new()),
         })
     }
 

@@ -51,6 +51,8 @@ message EnforcementState {
   string          fail_mode               = 5;
   SafetyConfig    safety                  = 6;
   bool            cost_limited            = 7;
+  // 0 = not throttled; > 0 = throttled to N requests per 60 seconds.
+  uint32          throttle_requests_per_minute = 8;
 }
 
 message SafetyConfig {

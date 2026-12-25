@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::agent_store::{AgentConfig, AgentKey, AgentStore};
+use crate::agent_store::{AgentConfig, AgentKey, AgentStore, CtrlBudgetAction};
 use crate::auth::SharedToken;
 use crate::budget::{BudgetLedger, usd_to_microdollars};
 
@@ -33,6 +33,7 @@ pub struct BudgetRequest {
     pub max_tokens_per_hour: Option<u64>,
     pub max_cost_per_day: Option<f64>,
     pub action: Option<String>,
+    pub throttle_requests_per_minute: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,6 +98,22 @@ async fn put_agent_config(
         Err(_) => return StatusCode::BAD_REQUEST,
     };
 
+    if let Some(rpm) = body
+        .budget
+        .as_ref()
+        .and_then(|b| b.throttle_requests_per_minute)
+        && !(1..=hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE).contains(&rpm)
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+
+    let budget_action = match body.budget.as_ref().and_then(|b| b.action.as_deref()) {
+        None | Some("pause") => CtrlBudgetAction::Pause,
+        Some("alert") => CtrlBudgetAction::Alert,
+        Some("throttle") => CtrlBudgetAction::Throttle,
+        Some(_) => return StatusCode::BAD_REQUEST,
+    };
+
     let config = AgentConfig {
         max_tokens_per_hour: body.budget.as_ref().and_then(|b| b.max_tokens_per_hour),
         max_cost_per_day_microdollars: body
@@ -107,7 +124,11 @@ async fn put_agent_config(
         allowed_models: body.allowed_models.unwrap_or_default(),
         safety_mode: body.safety_mode.unwrap_or_else(|| "monitor".into()),
         fail_mode: body.fail_mode.unwrap_or_else(|| "open".into()),
-        budget_blocks: body.budget.as_ref().and_then(|b| b.action.as_deref()) != Some("alert"),
+        budget_action,
+        throttle_requests_per_minute: body
+            .budget
+            .as_ref()
+            .and_then(|b| b.throttle_requests_per_minute),
     };
     state.store.upsert(&key, config).await;
     tracing::info!(
@@ -272,12 +293,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_config_maps_budget_action_to_budget_blocks() {
-        for (action_json, expected_blocks) in [
-            (r#"{"budget":{"action":"alert"}}"#, false),
-            (r#"{"budget":{"action":"pause"}}"#, true),
-            (r#"{"budget":{"action":"throttle"}}"#, true),
-            (r#"{"budget":{"max_tokens_per_hour":100}}"#, true),
+    async fn put_config_maps_budget_action_and_throttle_rpm() {
+        for (action_json, expected_action, expected_rpm, expected_effective_rpm) in [
+            (
+                r#"{"budget":{"action":"alert"}}"#,
+                CtrlBudgetAction::Alert,
+                None,
+                1,
+            ),
+            (
+                r#"{"budget":{"action":"pause"}}"#,
+                CtrlBudgetAction::Pause,
+                None,
+                1,
+            ),
+            (
+                r#"{"budget":{"action":"throttle"}}"#,
+                CtrlBudgetAction::Throttle,
+                None,
+                1,
+            ),
+            (
+                r#"{"budget":{"action":"throttle","throttle_requests_per_minute":5}}"#,
+                CtrlBudgetAction::Throttle,
+                Some(5),
+                5,
+            ),
+            (
+                r#"{"budget":{"max_tokens_per_hour":100}}"#,
+                CtrlBudgetAction::Pause,
+                None,
+                1,
+            ),
         ] {
             let store = make_store().await;
             let app = router(Arc::clone(&store));
@@ -292,13 +339,48 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.status(), StatusCode::OK, "for {action_json}");
             let cfg = store
                 .get(&AgentKey::new("default", "agent-action"))
                 .await
                 .expect("config stored");
-            assert_eq!(cfg.budget_blocks, expected_blocks, "for {action_json}");
+            assert_eq!(cfg.budget_action, expected_action, "for {action_json}");
+            assert_eq!(
+                cfg.throttle_requests_per_minute, expected_rpm,
+                "for {action_json}"
+            );
+            assert_eq!(
+                cfg.effective_throttle_rpm(),
+                expected_effective_rpm,
+                "for {action_json}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn put_config_rejects_zero_throttle_requests_per_minute() {
+        let store = make_store().await;
+        let app = router(Arc::clone(&store));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/agents/default/agent-zero/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"budget":{"action":"throttle","throttle_requests_per_minute":0}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            store
+                .get(&AgentKey::new("default", "agent-zero"))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -435,5 +517,37 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn put_config_rejects_unknown_budget_action_and_excessive_throttle_rpm() {
+        let store = make_store().await;
+        let app = router(Arc::clone(&store));
+
+        for payload in [
+            r#"{"budget":{"action":"throtlle"}}"#,
+            r#"{"budget":{"action":"Throttle"}}"#,
+            r#"{"budget":{"action":"throttle","throttle_requests_per_minute":10001}}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/agents/default/agent-bad/config")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {payload}");
+        }
+        assert!(
+            store
+                .get(&AgentKey::new("default", "agent-bad"))
+                .await
+                .is_none()
+        );
     }
 }

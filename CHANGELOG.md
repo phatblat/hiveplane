@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - `spec.budget.failMode` on an Agent, the chart value `ctrl.defaultFailMode`, and the operator setting `HIVEPLANE_CTRL_GRPC_ADDRESS`.
 - `just chart-test`, which checks the chart renders the invariants the fork relies on.
 - The chart value `proxy.pricing`, which adds or overrides model prices in every proxy (`HIVEPLANE_PRICING_JSON`).
+- `spec.budget.throttleRequestsPerMinute` on an Agent (optional, minimum `1`, default `1`), configuring the proxy-side request rate limit enforced while an Agent with `action: throttle` is over budget (`2026-12-25-implement-the-throttle-budget-action`).
 
 ### Changed
 
@@ -23,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - The operator's tenant Role grants pods `delete`, and admission rejects a `spec.timeout` the operator cannot read (it was ignored).
 - Admission no longer restricts `spec.budget.allowedModels` to a hardcoded 2024 provider catalog; any non-empty model name without whitespace or control characters is accepted (`2026-12-24-accept-any-model-name-in-allowedmodels`).
 - Admission now validates `spec.template.model.baseUrl` (requiring a valid `http://` or `https://` URL with a host, rejecting whitespace, control characters, and unsupported providers `ollama`/`custom`), and Deployment generation trims `baseUrl` defensively (`2026-12-24-validate-and-trim-model-baseurl`).
+- `spec.budget.action: throttle` now keeps Agent replicas running and enforces a proxy-side 60-second sliding-window request rate limit (`429 Too Many Requests` with `Retry-After`) instead of scaling to zero and blocking all traffic like `pause` (`2026-12-25-implement-the-throttle-budget-action`).
 
 ### Fixed
 

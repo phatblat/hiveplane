@@ -18,8 +18,11 @@ pub struct AgentConfigPayload {
 pub struct BudgetPayload {
     pub max_tokens_per_hour: Option<u64>,
     pub max_cost_per_day: Option<f64>,
-    /// `pause`, `alert` or `throttle`; ctrl blocks traffic on a spent budget unless it is `alert`.
+    /// `pause`, `alert`, or `throttle`: ctrl blocks traffic on `pause`, rate-limits on
+    /// `throttle`, and never blocks on `alert`.
     pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throttle_requests_per_minute: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -160,6 +163,7 @@ mod tests {
                 max_tokens_per_hour: Some(100_000),
                 max_cost_per_day: Some(5.0),
                 action: Some("alert".into()),
+                throttle_requests_per_minute: None,
             }),
             allowed_models: Some(vec!["gpt-4o".into()]),
             safety_mode: Some("monitor".into()),
@@ -169,6 +173,22 @@ mod tests {
         assert!(json.contains("max_tokens_per_hour"));
         assert!(json.contains("100000"));
         assert!(json.contains(r#""action":"alert""#));
+        assert!(!json.contains("throttle_requests_per_minute"));
+
+        let throttled = AgentConfigPayload {
+            budget: Some(BudgetPayload {
+                max_tokens_per_hour: Some(10_000),
+                max_cost_per_day: None,
+                action: Some("throttle".into()),
+                throttle_requests_per_minute: Some(5),
+            }),
+            allowed_models: None,
+            safety_mode: None,
+            fail_mode: Some("open".into()),
+        };
+        let throttled_json = serde_json::to_string(&throttled).unwrap();
+        assert!(throttled_json.contains(r#""action":"throttle""#));
+        assert!(throttled_json.contains(r#""throttle_requests_per_minute":5"#));
     }
 
     #[test]
