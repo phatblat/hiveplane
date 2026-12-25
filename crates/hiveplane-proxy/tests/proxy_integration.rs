@@ -1474,3 +1474,146 @@ async fn omp_route_meters_the_cost_omp_reports() {
         "the cost omp reports must be metered, got: {metrics}"
     );
 }
+
+#[tokio::test]
+async fn omp_model_field_cannot_shadow_model_id_against_allowlist() {
+    let gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&gateway)
+        .await;
+    let enforcement = CachedEnforcementState {
+        allowed_models: vec!["allowed".to_string()],
+        ..allow_all_enforcement()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(omp_config(&gateway), enforcement).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"allowed","modelId":"anthropic/claude-opus-5","context":{}}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 429);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("anthropic/claude-opus-5"),
+        "rejection must name the disallowed modelId, got: {body}"
+    );
+    gateway.verify().await;
+}
+
+#[tokio::test]
+async fn duplicate_model_keys_are_rejected_with_400_under_cost_budget() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, cost_limited_enforcement()).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","model":"unpriced-model","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 400);
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn cost_budget_refuses_non_empty_non_generation_body_without_model() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"data":[]}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let config = Config {
+        openai_base_url: Some(mock.uri()),
+        openai_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, cost_limited_enforcement()).await;
+    let client = reqwest::Client::new();
+
+    let post_resp = client
+        .post(format!("{base}/openai/v1/embeddings"))
+        .header("content-type", "application/json")
+        .body(r#"{"foo":"bar"}"#)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(post_resp.status(), 429);
+    let body = post_resp.text().await.unwrap();
+    assert!(body.contains("model has no price: unknown"), "{body}");
+
+    let get_resp = client
+        .get(format!("{base}/openai/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+
+    mock.verify().await;
+}
+
+#[tokio::test]
+async fn omp_empty_body_allowlist_exemption_applies_only_to_get() {
+    let gateway = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(r#"{"models":[]}"#, "application/json"),
+        )
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&gateway)
+        .await;
+    let enforcement = CachedEnforcementState {
+        allowed_models: vec!["anthropic/claude-sonnet-5".to_string()],
+        ..allow_all_enforcement()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(omp_config(&gateway), enforcement).await;
+    let client = reqwest::Client::new();
+
+    let post_resp = client
+        .post(format!("{base}/omp/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), 429);
+
+    let get_resp = client
+        .get(format!("{base}/omp/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+
+    gateway.verify().await;
+}

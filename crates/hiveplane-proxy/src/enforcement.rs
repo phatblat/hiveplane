@@ -20,6 +20,7 @@ pub fn refuse_unpriced(
     state: &CachedEnforcementState,
     provider: &Provider,
     model: &str,
+    has_body: bool,
     prices: &PriceTable,
 ) -> Option<Response<Body>> {
     if !state.ctrl_connected
@@ -30,14 +31,20 @@ pub fn refuse_unpriced(
     {
         return None;
     }
-    if state.cost_limited
-        && *provider != Provider::OmpGateway
-        && model != "unknown"
-        && !prices.has_model(model)
-    {
-        return Some(enforcement_rejection_response(&format!(
-            "model has no price: {model}"
-        )));
+    if state.cost_limited && *provider != Provider::OmpGateway {
+        if model == "unknown" {
+            if has_body {
+                return Some(enforcement_rejection_response(
+                    "model has no price: unknown",
+                ));
+            }
+            return None;
+        }
+        if !prices.has_model(model) {
+            return Some(enforcement_rejection_response(&format!(
+                "model has no price: {model}"
+            )));
+        }
     }
     None
 }
@@ -137,6 +144,30 @@ mod tests {
             ..Default::default()
         };
         let prices = PriceTable::embedded();
-        assert!(refuse_unpriced(&state, &Provider::OpenAI, "unpriced-model", &prices).is_none());
+        assert!(
+            refuse_unpriced(&state, &Provider::OpenAI, "unpriced-model", true, &prices).is_none()
+        );
+    }
+
+    #[test]
+    fn refuse_unpriced_rejects_unknown_model_with_body() {
+        let state = CachedEnforcementState {
+            cost_limited: true,
+            ..connected_allow_all()
+        };
+        let prices = PriceTable::embedded();
+        let resp = refuse_unpriced(&state, &Provider::OpenAI, "unknown", true, &prices)
+            .expect("unknown model with request body must be refused");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn refuse_unpriced_allows_unknown_model_without_body() {
+        let state = CachedEnforcementState {
+            cost_limited: true,
+            ..connected_allow_all()
+        };
+        let prices = PriceTable::embedded();
+        assert!(refuse_unpriced(&state, &Provider::OpenAI, "unknown", false, &prices).is_none());
     }
 }
