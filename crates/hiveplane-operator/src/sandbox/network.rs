@@ -311,6 +311,24 @@ async fn resolve_endpoint_rules(endpoints: &[String]) -> Vec<NetworkPolicyEgress
     }]
 }
 
+/// Format an IP address as a single-host CIDR (`/32` for IPv4, `/128` for IPv6).
+fn ip_host_cidr(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{}/32", v4),
+        IpAddr::V6(v6) => format!("{}/128", v6),
+    }
+}
+
+/// Convert resolved socket addresses into sorted, deduplicated host CIDRs.
+fn socket_addrs_to_cidrs(addrs: impl IntoIterator<Item = std::net::SocketAddr>) -> Vec<String> {
+    addrs
+        .into_iter()
+        .map(|addr| ip_host_cidr(addr.ip()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Resolve a single endpoint entry to one or more CIDRs.
 async fn resolve_endpoint(endpoint: &str) -> Vec<String> {
     // Already a CIDR?
@@ -318,9 +336,13 @@ async fn resolve_endpoint(endpoint: &str) -> Vec<String> {
         return vec![endpoint.to_string()];
     }
 
-    // Bare IP address?
-    if let Ok(ip) = endpoint.parse::<IpAddr>() {
-        return vec![format!("{}/32", ip)];
+    // Bare IP address (with optional brackets around IPv6)?
+    let bare = endpoint
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(endpoint);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return vec![ip_host_cidr(ip)];
     }
 
     // Strip wildcard prefix for resolution (e.g., "*.openai.com" → "openai.com")
@@ -329,11 +351,7 @@ async fn resolve_endpoint(endpoint: &str) -> Vec<String> {
     // Hostname → DNS resolution
     match tokio::net::lookup_host(format!("{}:443", hostname)).await {
         Ok(addrs) => {
-            let cidrs: Vec<String> = addrs
-                .map(|addr| format!("{}/32", addr.ip()))
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
+            let cidrs = socket_addrs_to_cidrs(addrs);
 
             if cidrs.is_empty() {
                 warn!(
@@ -683,5 +701,61 @@ mod tests {
             assert_eq!(egress[1], ctrl_egress_rule(&ctrl_target));
             assert_eq!(&egress[2..], apiserver_egress_rules(&apiserver_targets));
         }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_endpoint_bare_ipv4_and_ipv6() {
+        assert_eq!(
+            resolve_endpoint("0.250.250.254").await,
+            vec!["0.250.250.254/32"]
+        );
+        assert_eq!(
+            resolve_endpoint("fd07:b51a:cc66:f0::fe").await,
+            vec!["fd07:b51a:cc66:f0::fe/128"]
+        );
+        assert_eq!(
+            resolve_endpoint("[fd07:b51a:cc66:f0::fe]").await,
+            vec!["fd07:b51a:cc66:f0::fe/128"]
+        );
+    }
+
+    #[test]
+    fn test_socket_addrs_to_cidrs_formats_ipv4_and_ipv6_deterministically() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let addrs = vec![
+            SocketAddr::new(
+                IpAddr::V6("fd07:b51a:cc66:f0::fe".parse::<Ipv6Addr>().unwrap()),
+                443,
+            ),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 250, 250, 254)), 443),
+            SocketAddr::new(
+                IpAddr::V6("fd07:b51a:cc66:f0::fe".parse::<Ipv6Addr>().unwrap()),
+                443,
+            ),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 250, 250, 254)), 80),
+        ];
+        assert_eq!(
+            socket_addrs_to_cidrs(addrs),
+            vec!["0.250.250.254/32", "fd07:b51a:cc66:f0::fe/128"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_endpoint_rules_preserves_ipv6_prefix_length() {
+        let rules = resolve_endpoint_rules(&[
+            "0.250.250.254".to_string(),
+            "fd07:b51a:cc66:f0::fe".to_string(),
+        ])
+        .await;
+        assert_eq!(rules.len(), 1);
+        let cidrs: Vec<&str> = rules[0]
+            .to
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.ip_block.as_ref().unwrap().cidr.as_str())
+            .collect();
+        assert_eq!(cidrs, vec!["0.250.250.254/32", "fd07:b51a:cc66:f0::fe/128"]);
     }
 }

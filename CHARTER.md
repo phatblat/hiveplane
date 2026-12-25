@@ -26,4 +26,4 @@ Upstream's own documentation stays where upstream keeps it: [README.md](README.m
 
 ## Route
 
-The fork carries twenty patches on upstream `87bc000`. What comes next is in [ROADMAP.md](ROADMAP.md).
+The fork carries twenty-one patches on upstream `87bc000`. What comes next is in [ROADMAP.md](ROADMAP.md).
