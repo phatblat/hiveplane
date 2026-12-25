@@ -27,6 +27,8 @@ pub struct CachedEnforcementState {
     pub allowed_models: Vec<String>,
     pub fail_mode: String,
     pub safety_allowed_paths: Vec<String>,
+    /// A cost budget is set, so a model without a price cannot be metered.
+    pub cost_limited: bool,
     pub ctrl_connected: bool,
     pub disconnected_since: Option<Instant>,
 }
@@ -40,6 +42,7 @@ impl Default for CachedEnforcementState {
             allowed_models: vec![],
             fail_mode: "open".into(),
             safety_allowed_paths: vec![],
+            cost_limited: false,
             ctrl_connected: false,
             disconnected_since: None,
         }
@@ -155,10 +158,12 @@ fn read_workload_token(path: &str) -> Option<String> {
 /// - On disconnect, marks `ctrl_connected = false` with a `disconnected_since`
 ///   timestamp.
 /// - Reconnects with exponential backoff.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     endpoint: String,
     agent_id: String,
     namespace: String,
+    pod_name: String,
     task_id: String,
     shared_token: Option<String>,
     workload_token_path: String,
@@ -169,6 +174,7 @@ pub fn spawn(
         endpoint,
         agent_id,
         namespace,
+        pod_name,
         task_id,
         shared_token,
         workload_token_path,
@@ -177,10 +183,12 @@ pub fn spawn(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     endpoint: String,
     agent_id: String,
     namespace: String,
+    pod_name: String,
     task_id: String,
     shared_token: Option<String>,
     workload_token_path: String,
@@ -194,6 +202,7 @@ async fn run(
             &endpoint,
             &agent_id,
             &namespace,
+            &pod_name,
             &task_id,
             shared_token.as_deref(),
             &workload_token_path,
@@ -226,10 +235,12 @@ async fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_stream(
     endpoint: &str,
     agent_id: &str,
     namespace: &str,
+    pod_name: &str,
     task_id: &str,
     shared_token: Option<&str>,
     workload_token_path: &str,
@@ -249,6 +260,7 @@ async fn connect_and_stream(
         &sidecar_tx,
         agent_id,
         namespace,
+        pod_name,
         task_id,
         usage_accumulator,
         unix_millis(),
@@ -305,6 +317,7 @@ async fn connect_and_stream(
                             safety_allowed_paths: s.safety
                                 .map(|sc| sc.allowed_paths)
                                 .unwrap_or_default(),
+                            cost_limited: s.cost_limited,
                             ctrl_connected: true,
                             disconnected_since: None,
                         });
@@ -323,6 +336,7 @@ async fn send_initial_stream_messages(
     sidecar_tx: &mpsc::Sender<SidecarMessage>,
     agent_id: &str,
     namespace: &str,
+    pod_name: &str,
     task_id: &str,
     usage_accumulator: &mut UsageAccumulator,
     now_ms: i64,
@@ -333,6 +347,7 @@ async fn send_initial_stream_messages(
                 agent_id: agent_id.to_string(),
                 namespace: namespace.to_string(),
                 task_id: task_id.to_string(),
+                pod_name: pod_name.to_string(),
             })),
         })
         .await?;
@@ -579,9 +594,17 @@ mod tests {
         });
 
         let (tx, mut rx) = mpsc::channel::<SidecarMessage>(2);
-        send_initial_stream_messages(&tx, "agent-1", "default", "task-1", &mut accumulator, 2_500)
-            .await
-            .expect("initial stream messages should send");
+        send_initial_stream_messages(
+            &tx,
+            "agent-1",
+            "default",
+            "pod-1",
+            "task-1",
+            &mut accumulator,
+            2_500,
+        )
+        .await
+        .expect("initial stream messages should send");
 
         let handshake = rx.recv().await.expect("handshake message");
         assert!(matches!(
@@ -590,7 +613,8 @@ mod tests {
                 agent_id,
                 namespace,
                 task_id,
-            })) if agent_id == "agent-1" && namespace == "default" && task_id == "task-1"
+                pod_name,
+            })) if agent_id == "agent-1" && namespace == "default" && task_id == "task-1" && pod_name == "pod-1"
         ));
 
         let snapshot = rx.recv().await.expect("snapshot message");

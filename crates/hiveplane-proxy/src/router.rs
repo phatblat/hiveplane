@@ -5,6 +5,7 @@ use crate::{
     ctrl_stream_client::CachedEnforcementState,
     error::ProxyError,
     forward::forward_request,
+    metering::PriceTable,
     metrics_server::{self, ProxyMetrics},
     provider::Provider,
     task_runtime::TaskRuntime,
@@ -28,6 +29,8 @@ pub struct AppState {
     /// Channel for sending metering events to hiveplane-ctrl.
     pub metering_event_tx: tokio::sync::mpsc::Sender<MeteringEvent>,
     pub task_runtime: Arc<TaskRuntime>,
+    /// Model prices: the embedded table overlaid with `HIVEPLANE_PRICING_JSON`.
+    pub price_table: Arc<PriceTable>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -169,6 +172,7 @@ mod tests {
             enforcement: tokio::sync::watch::channel(CachedEnforcementState::default()).1,
             metering_event_tx: make_test_metering_tx(),
             task_runtime: Arc::new(TaskRuntime::from_config(config).unwrap()),
+            price_table: Arc::new(PriceTable::embedded()),
         })
     }
 

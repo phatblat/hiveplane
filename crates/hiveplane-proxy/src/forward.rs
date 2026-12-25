@@ -124,6 +124,11 @@ pub async fn forward_request(
     if let Some(resp) = crate::enforcement::check_and_respond(&enforcement, &model_name) {
         return Ok(resp);
     }
+    if let Some(resp) =
+        crate::enforcement::refuse_unpriced(&enforcement, provider, &model_name, &state.price_table)
+    {
+        return Ok(resp);
+    }
 
     // Enforce path allow-list from cached enforcement state.
     let allowed_paths = &enforcement.safety_allowed_paths;
@@ -212,9 +217,12 @@ pub async fn forward_request(
             provider: format!("{:?}", provider),
             model: model_name.clone(),
         };
-        let price_table = metering::PriceTable::default_table();
-        let usage =
-            metering::extract_usage_non_streaming(provider, &body_bytes, &model_name, &price_table);
+        let usage = metering::extract_usage_non_streaming(
+            provider,
+            &body_bytes,
+            &model_name,
+            &state.price_table,
+        );
         if let Some(ref usage) = usage {
             tracing::info!(
                 provider = %format!("{:?}", &usage.provider),
@@ -286,6 +294,7 @@ pub async fn forward_request(
         provider: provider.clone(),
         model: model_name.clone(),
         usage_must_be_readable: usage_must_be_readable(provider, &method, status.is_success()),
+        price_table: Arc::clone(&state.price_table),
     };
 
     tokio::spawn(flush_at_stream_end(rx, ctx));
@@ -605,6 +614,7 @@ struct StreamCompletionCtx {
     provider: Provider,
     model: String,
     usage_must_be_readable: bool,
+    price_table: Arc<metering::PriceTable>,
 }
 
 /// Drain the captured SSE chunks, extract usage, update metrics, send metering event.
@@ -619,14 +629,9 @@ async fn flush_at_stream_end(mut rx: tokio::sync::mpsc::Receiver<Bytes>, ctx: St
         model: ctx.model.clone(),
     };
 
-    let price_table = metering::PriceTable::default_table();
-    let usage = tap.finish().map(|(input, output)| UsageRecord {
-        provider: ctx.provider.clone(),
-        model: ctx.model.clone(),
-        input_tokens: input,
-        output_tokens: output,
-        cost_usd: price_table.cost_usd(&ctx.model, input, output),
-    });
+    let usage = tap
+        .finish()
+        .map(|usage| metering::usage_record(&ctx.provider, &ctx.model, usage, &ctx.price_table));
 
     if let Some(ref usage) = usage {
         tracing::info!(

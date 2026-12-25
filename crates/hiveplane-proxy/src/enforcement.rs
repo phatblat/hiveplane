@@ -4,11 +4,34 @@ use axum::{
 };
 
 use crate::ctrl_stream_client::{CachedEnforcementState, GRACE_SECS};
+use crate::metering::PriceTable;
+use crate::provider::Provider;
 
 /// Check enforcement state and return an HTTP rejection response, or None to allow.
 pub fn check_and_respond(state: &CachedEnforcementState, model: &str) -> Option<Response<Body>> {
     let reason = state.check_allowed(model, GRACE_SECS)?;
     Some(enforcement_rejection_response(&reason))
+}
+
+/// With a cost budget set, refuse a model the price table cannot price: its cost would be
+/// counted as zero and the budget would never run out. omp reports its own cost, so its
+/// route is exempt.
+pub fn refuse_unpriced(
+    state: &CachedEnforcementState,
+    provider: &Provider,
+    model: &str,
+    prices: &PriceTable,
+) -> Option<Response<Body>> {
+    if state.cost_limited
+        && *provider != Provider::OmpGateway
+        && model != "unknown"
+        && !prices.has_model(model)
+    {
+        return Some(enforcement_rejection_response(&format!(
+            "model has no price: {model}"
+        )));
+    }
+    None
 }
 
 fn enforcement_rejection_response(reason: &str) -> Response<Body> {

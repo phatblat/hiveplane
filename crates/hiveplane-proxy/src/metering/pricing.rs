@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use serde::Deserialize;
 
 /// Per-model pricing: cost per 1 million tokens.
@@ -20,43 +21,43 @@ pub struct PriceTable {
 }
 
 const MISSING_MODEL_WARN_INTERVAL: Duration = Duration::from_secs(300);
-const PRICING_PATH_ENV: &str = "HIVEPLANE_PRICING_PATH";
+/// JSON object of `model -> {input_per_million, output_per_million}` that is
+/// overlaid on the embedded table.
+pub const PRICING_JSON_ENV: &str = "HIVEPLANE_PRICING_JSON";
 const EMBEDDED_PRICING_ASSET: &str = include_str!("../../pricing/models.json");
 
-const FALLBACK_PRICES: &[(&str, f64, f64)] = &[
-    ("gpt-4o", 2.50, 10.00),
-    ("gpt-4o-mini", 0.15, 0.60),
-    ("gpt-4-turbo", 10.00, 30.00),
-    ("gpt-3.5-turbo", 0.50, 1.50),
-    ("claude-3-5-sonnet-20241022", 3.00, 15.00),
-    ("claude-3-5-haiku-20241022", 0.80, 4.00),
-    ("claude-3-opus-20240229", 15.00, 75.00),
-    ("gemini-1.5-pro", 1.25, 5.00),
-    ("gemini-1.5-flash", 0.075, 0.30),
-    ("gemini-2.0-flash", 0.10, 0.40),
-    ("llama3", 0.00, 0.00),
-    ("llama3.2", 0.00, 0.00),
-];
-
 impl PriceTable {
-    /// Build the default price table from externalized JSON pricing.
-    pub fn default_table() -> Self {
-        let prices = match load_price_map() {
-            Ok(prices) => prices,
-            Err(error) => {
-                tracing::warn!(%error, "failed to load pricing asset; using hardcoded fallback");
-                fallback_price_map()
-            }
-        };
-
+    fn from_prices(prices: HashMap<String, ModelPrice>) -> Self {
         PriceTable {
             prices,
             warned_missing_models: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// The price table embedded in the binary.
+    pub fn embedded() -> Self {
+        Self::from_prices(embedded_prices())
+    }
+
+    /// The embedded table with every entry of `raw` (a JSON price map) added or replaced.
+    pub fn with_overrides(raw: &str) -> Result<Self, serde_json::Error> {
+        let overrides: HashMap<String, ModelPrice> = serde_json::from_str(raw)?;
+        let mut prices = embedded_prices();
+        prices.extend(overrides);
+        Ok(Self::from_prices(prices))
+    }
+
+    /// The embedded table, overlaid with `HIVEPLANE_PRICING_JSON` when it is set and not blank.
+    pub fn from_env() -> anyhow::Result<Self> {
+        match std::env::var(PRICING_JSON_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => Self::with_overrides(&raw)
+                .with_context(|| format!("{PRICING_JSON_ENV} is not a valid price map")),
+            _ => Ok(Self::embedded()),
+        }
+    }
+
     /// Calculate the cost in USD for the given model and token counts.
-    /// Returns 0.0 for unknown models (including Ollama models with free pricing).
+    /// Returns 0.0 for a model with no price.
     pub fn cost_usd(&self, model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
         match self.prices.get(model) {
             Some(price) => {
@@ -94,38 +95,29 @@ impl PriceTable {
     }
 }
 
-fn load_price_map() -> Result<HashMap<String, ModelPrice>, String> {
-    if let Some(path) = std::env::var_os(PRICING_PATH_ENV) {
-        let path = std::path::PathBuf::from(path);
-        let data = std::fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        return parse_price_map(&data).map_err(|err| {
-            format!(
-                "failed to parse pricing JSON from {}: {err}",
-                path.display()
-            )
-        });
+fn embedded_prices() -> HashMap<String, ModelPrice> {
+    serde_json::from_str(EMBEDDED_PRICING_ASSET).expect("pricing/models.json is a valid price map")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_replace_and_extend_the_embedded_table() {
+        let table = PriceTable::with_overrides(
+            r#"{"gpt-4o":{"input_per_million":1.0,"output_per_million":2.0},
+                "m1":{"input_per_million":3.0,"output_per_million":4.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(table.cost_usd("gpt-4o", 1_000_000, 1_000_000), 3.0);
+        assert_eq!(table.cost_usd("m1", 1_000_000, 0), 3.0);
+        assert!(table.has_model("gpt-4o-mini"), "embedded entries are kept");
     }
 
-    parse_price_map(EMBEDDED_PRICING_ASSET)
-        .map_err(|err| format!("failed to parse embedded pricing JSON: {err}"))
-}
-
-fn parse_price_map(raw: &str) -> Result<HashMap<String, ModelPrice>, serde_json::Error> {
-    serde_json::from_str(raw)
-}
-
-fn fallback_price_map() -> HashMap<String, ModelPrice> {
-    FALLBACK_PRICES
-        .iter()
-        .map(|(model, input_per_million, output_per_million)| {
-            (
-                (*model).to_string(),
-                ModelPrice {
-                    input_per_million: *input_per_million,
-                    output_per_million: *output_per_million,
-                },
-            )
-        })
-        .collect()
+    #[test]
+    fn invalid_override_is_an_error() {
+        assert!(PriceTable::with_overrides("not json").is_err());
+        assert!(PriceTable::with_overrides(r#"{"m":{"input_per_million":1.0}}"#).is_err());
+    }
 }
