@@ -45,3 +45,4 @@ Every later budget feature depends on the stream connecting, so the connection a
 
 - 2026-12-24: Extended by [2026-12-24-make-agent-budgets-hold](./2026-12-24-make-agent-budgets-hold.md). The decision is unchanged.
 - 2026-12-24: Extended by [2026-12-24-tighten-gemini-path-model-extraction](./2026-12-24-tighten-gemini-path-model-extraction.md). The decision is unchanged.
+- 2026-12-24: Extended by [2026-12-24-allow-ctrl-egress-in-sandbox-networkpolicy](./2026-12-24-allow-ctrl-egress-in-sandbox-networkpolicy.md). The decision is unchanged.
