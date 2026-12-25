@@ -16,6 +16,7 @@ use agent_store::AgentStore;
 pub use agent_store::{AgentKey, CtrlBudgetAction};
 use auth::SharedToken;
 use budget::BudgetLedger;
+use checkpoint::CheckpointManager;
 use stream_service::AgentStreamServiceImpl;
 use workload_identity::WorkloadIdentityVerifier;
 
@@ -56,6 +57,27 @@ pub async fn serve_with_security(
     shared_token: Option<String>,
     workload_identity_verifier: Option<Arc<dyn WorkloadIdentityVerifier>>,
 ) -> anyhow::Result<()> {
+    serve_with_checkpoint(
+        grpc_listener,
+        http_listener,
+        store,
+        ledger,
+        shared_token,
+        workload_identity_verifier,
+        None,
+    )
+    .await
+}
+
+pub async fn serve_with_checkpoint(
+    grpc_listener: TcpListener,
+    http_listener: TcpListener,
+    store: Arc<AgentStore>,
+    ledger: Arc<BudgetLedger>,
+    shared_token: Option<String>,
+    workload_identity_verifier: Option<Arc<dyn WorkloadIdentityVerifier>>,
+    checkpoint: Option<Arc<CheckpointManager>>,
+) -> anyhow::Result<()> {
     let grpc_addr = grpc_listener.local_addr()?;
     let http_addr = http_listener.local_addr()?;
     let shared_token = shared_token.map(SharedToken::new).transpose()?;
@@ -67,10 +89,11 @@ pub async fn serve_with_security(
         workload_identity_verifier,
     );
 
-    let http_router = http_handler::router_with_auth_and_ledger(
+    let http_router = http_handler::router_with_checkpoint(
         Arc::clone(&store),
         Arc::clone(&ledger),
         shared_token,
+        checkpoint,
     );
 
     let grpc_server = tonic::transport::Server::builder()

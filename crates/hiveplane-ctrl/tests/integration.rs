@@ -626,3 +626,183 @@ async fn same_named_agents_in_different_namespaces_stay_isolated_end_to_end() {
     drop(tx_a);
     drop(tx_b);
 }
+
+#[tokio::test]
+async fn agent_config_and_budget_survive_ctrl_restart_without_operator_repush() {
+    use hiveplane_ctrl::checkpoint::{
+        CheckpointBackend, CheckpointManager, MemoryCheckpointBackend,
+    };
+    use std::sync::Arc;
+
+    let backend = MemoryCheckpointBackend::new();
+
+    // Instance #1: boot ctrl with empty in-memory state backed by shared checkpoint.
+    let grpc_listener_1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_listener_1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_url_1 = format!("http://{}", grpc_listener_1.local_addr().unwrap());
+    let http_url_1 = format!("http://{}", http_listener_1.local_addr().unwrap());
+
+    let store_1 = hiveplane_ctrl::agent_store::AgentStore::new();
+    let ledger_1 = hiveplane_ctrl::budget::BudgetLedger::new();
+    let checkpoint_1 = CheckpointManager::new(
+        Arc::clone(&backend) as Arc<dyn CheckpointBackend>,
+        Arc::clone(&store_1),
+        Arc::clone(&ledger_1),
+    );
+    checkpoint_1.restore_all().await.unwrap();
+
+    let server_1 = tokio::spawn(hiveplane_ctrl::serve_with_checkpoint(
+        grpc_listener_1,
+        http_listener_1,
+        Arc::clone(&store_1),
+        Arc::clone(&ledger_1),
+        None,
+        None,
+        Some(Arc::clone(&checkpoint_1)),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Push config via HTTP (triggers write-through checkpoint flush).
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!(
+            "{http_url_1}/internal/agents/team-a/agent-persist/config"
+        ))
+        .json(&serde_json::json!({
+            "allowed_models": ["gpt-4o"],
+            "budget": {
+                "max_tokens_per_hour": 100,
+                "action": "throttle",
+                "throttle_requests_per_minute": 3
+            },
+            "fail_mode": "closed"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Record 150 tokens via gRPC MeteringEvent and flush checkpoint.
+    let channel_1 = tonic::transport::Channel::from_shared(grpc_url_1)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client_1 = AgentStreamServiceClient::new(channel_1);
+    let (tx_1, rx_1) = tokio::sync::mpsc::channel(8);
+    tx_1.send(SidecarMessage {
+        payload: Some(SP::Handshake(Handshake {
+            agent_id: "agent-persist".into(),
+            namespace: "team-a".into(),
+            task_id: String::new(),
+            pod_name: "pod-1".into(),
+        })),
+    })
+    .await
+    .unwrap();
+    let mut stream_1 = client_1
+        .stream(ReceiverStream::new(rx_1))
+        .await
+        .unwrap()
+        .into_inner();
+    let _initial_1 = stream_1.message().await.unwrap().unwrap();
+
+    tx_1.send(SidecarMessage {
+        payload: Some(SP::Metering(MeteringEvent {
+            model: "gpt-4o".into(),
+            prompt_tokens: 100,
+            output_tokens: 50,
+            cost_microdollars: 0,
+            timestamp_ms: 1,
+        })),
+    })
+    .await
+    .unwrap();
+    let after_metering = match stream_1.message().await.unwrap().unwrap().payload.unwrap() {
+        CtrlPayload::State(s) => s,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(after_metering.budget_remaining_tokens, -50);
+    assert!(after_metering.allow_traffic);
+    assert_eq!(after_metering.throttle_requests_per_minute, 3);
+
+    checkpoint_1.flush().await.unwrap();
+
+    // Tear down instance #1 completely.
+    drop(tx_1);
+    drop(stream_1);
+    server_1.abort();
+    drop(checkpoint_1);
+    drop(store_1);
+    drop(ledger_1);
+
+    // Instance #2: fresh AgentStore & BudgetLedger, restore_all BEFORE serving, zero HTTP pushes.
+    let store_2 = hiveplane_ctrl::agent_store::AgentStore::new();
+    let ledger_2 = hiveplane_ctrl::budget::BudgetLedger::new();
+    let checkpoint_2 = CheckpointManager::new(
+        Arc::clone(&backend) as Arc<dyn CheckpointBackend>,
+        Arc::clone(&store_2),
+        Arc::clone(&ledger_2),
+    );
+    checkpoint_2.restore_all().await.unwrap();
+
+    let grpc_listener_2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_listener_2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_url_2 = format!("http://{}", grpc_listener_2.local_addr().unwrap());
+
+    let server_2 = tokio::spawn(hiveplane_ctrl::serve_with_checkpoint(
+        grpc_listener_2,
+        http_listener_2,
+        Arc::clone(&store_2),
+        Arc::clone(&ledger_2),
+        None,
+        None,
+        Some(Arc::clone(&checkpoint_2)),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Reconnect a proxy stream to instance #2 and assert the very first EnforcementState.
+    let channel_2 = tonic::transport::Channel::from_shared(grpc_url_2)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client_2 = AgentStreamServiceClient::new(channel_2);
+    let (tx_2, rx_2) = tokio::sync::mpsc::channel(4);
+    tx_2.send(SidecarMessage {
+        payload: Some(SP::Handshake(Handshake {
+            agent_id: "agent-persist".into(),
+            namespace: "team-a".into(),
+            task_id: String::new(),
+            pod_name: "pod-1".into(),
+        })),
+    })
+    .await
+    .unwrap();
+    drop(tx_2);
+
+    let mut stream_2 = client_2
+        .stream(ReceiverStream::new(rx_2))
+        .await
+        .unwrap()
+        .into_inner();
+    let first_state = match stream_2
+        .message()
+        .await
+        .unwrap()
+        .expect("initial enforcement state after restart")
+        .payload
+        .unwrap()
+    {
+        CtrlPayload::State(s) => s,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    assert_eq!(first_state.allowed_models, vec!["gpt-4o".to_string()]);
+    assert!(first_state.allow_traffic);
+    assert_eq!(first_state.throttle_requests_per_minute, 3);
+    assert_eq!(first_state.budget_remaining_tokens, -50);
+    assert_eq!(first_state.fail_mode, "closed");
+
+    server_2.abort();
+}

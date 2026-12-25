@@ -12,7 +12,7 @@ async fn main() -> anyhow::Result<()> {
 
     let store = hiveplane_ctrl::agent_store::AgentStore::new();
     let ledger = hiveplane_ctrl::budget::BudgetLedger::new();
-    if let (Some(namespace), Some(configmap)) = (
+    let checkpoint = if let (Some(namespace), Some(configmap)) = (
         cfg.checkpoint_namespace.as_deref(),
         cfg.checkpoint_configmap.as_deref(),
     ) {
@@ -21,13 +21,20 @@ async fn main() -> anyhow::Result<()> {
             namespace,
             configmap,
         );
-        checkpoint_store.restore_into(&ledger).await?;
-        hiveplane_ctrl::checkpoint::spawn_periodic_flush(
-            checkpoint_store,
+        let manager = hiveplane_ctrl::checkpoint::CheckpointManager::new(
+            std::sync::Arc::new(checkpoint_store),
+            std::sync::Arc::clone(&store),
             std::sync::Arc::clone(&ledger),
+        );
+        manager.restore_all().await?;
+        hiveplane_ctrl::checkpoint::spawn_periodic_flush(
+            std::sync::Arc::clone(&manager),
             std::time::Duration::from_secs(30),
         );
-    }
+        Some(manager)
+    } else {
+        None
+    };
 
     let grpc_listener = tokio::net::TcpListener::bind(cfg.grpc_addr).await?;
     let http_listener = tokio::net::TcpListener::bind(cfg.http_addr).await?;
@@ -44,13 +51,14 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    hiveplane_ctrl::serve_with_security(
+    hiveplane_ctrl::serve_with_checkpoint(
         grpc_listener,
         http_listener,
         store,
         ledger,
         cfg.shared_token,
         workload_identity_verifier,
+        checkpoint,
     )
     .await
 }
