@@ -91,4 +91,39 @@ if echo "$DEFAULT_DEP" | grep -q HIVEPLANE_PROXY_PRICING_JSON; then
   fail "HIVEPLANE_PROXY_PRICING_JSON must be absent when proxy.pricing is empty"
 fi
 
+echo "--- ctrl.sharedToken renders hiveplane-ctrl-shared-token in release and every watched tenant namespace"
+SHARED_SECRETS=$(helm template hp . \
+  --set ctrl.sharedToken=test-token \
+  --set watchNamespaces='{tenant-a,tenant-b}' \
+  --namespace hiveplane \
+  --show-only templates/ctrl-shared-token-secret.yaml)
+SHARED_COUNT=$(echo "$SHARED_SECRETS" | grep -cE '^kind: Secret$' || true)
+[ "$SHARED_COUNT" -eq 3 ] || fail "expected 3 hiveplane-ctrl-shared-token Secrets, got $SHARED_COUNT"
+SHARED_NAME_COUNT=$(echo "$SHARED_SECRETS" | grep -cE '^  name: hiveplane-ctrl-shared-token$' || true)
+[ "$SHARED_NAME_COUNT" -eq 3 ] || fail "expected 3 Secrets named hiveplane-ctrl-shared-token, got $SHARED_NAME_COUNT"
+for ns in hiveplane tenant-a tenant-b; do
+  echo "$SHARED_SECRETS" | grep -qE "^  namespace: ${ns}$" \
+    || fail "expected hiveplane-ctrl-shared-token Secret in namespace $ns"
+done
+
+echo "--- ctrl.sharedToken deduplicates release and repeated watchNamespaces"
+DEDUP_SECRETS=$(helm template hp . \
+  --set ctrl.sharedToken=test-token \
+  --set watchNamespaces='{hiveplane,tenant-a,tenant-a}' \
+  --namespace hiveplane \
+  --show-only templates/ctrl-shared-token-secret.yaml)
+DEDUP_COUNT=$(echo "$DEDUP_SECRETS" | grep -cE '^kind: Secret$' || true)
+[ "$DEDUP_COUNT" -eq 2 ] || fail "expected 2 deduplicated Secrets, got $DEDUP_COUNT"
+for ns in hiveplane tenant-a; do
+  NS_COUNT=$(echo "$DEDUP_SECRETS" | grep -cE "^  namespace: ${ns}$" || true)
+  [ "$NS_COUNT" -eq 1 ] || fail "expected exactly 1 Secret in namespace $ns, got $NS_COUNT"
+done
+
+echo "--- ctrl.sharedToken unset renders zero hiveplane-ctrl-shared-token Secrets"
+NO_TOKEN=$(helm template hp . \
+  --set watchNamespaces='{tenant-a,tenant-b}' \
+  --namespace hiveplane)
+NO_TOKEN_COUNT=$(echo "$NO_TOKEN" | grep -cE '^  name: hiveplane-ctrl-shared-token$' || true)
+[ "$NO_TOKEN_COUNT" -eq 0 ] || fail "expected 0 hiveplane-ctrl-shared-token Secrets when ctrl.sharedToken is empty, got $NO_TOKEN_COUNT"
+
 echo "all chart assertions passed"
