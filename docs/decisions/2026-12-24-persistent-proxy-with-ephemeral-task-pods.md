@@ -6,7 +6,7 @@ Upstream Hiveplane runs each `Agent` as a long-lived `Deployment` whose Pods pai
 
 Scaling upstream's `Deployment` down to zero (`minReplicas: 0`) does not solve this safely: the `Agent` controller does not watch `AgentTask`s (up to 30 s scale-up delay), and Kubernetes's `Deployment` controller does not know which replica is busy when scaling down, so it can terminate an active task mid-run.
 
-This decision is extended by [2026-12-24-authenticate-task-pods-to-agent-proxy](./2026-12-24-authenticate-task-pods-to-agent-proxy.md) and [2026-12-24-run-shared-omp-auth-gateway-and-broker](./2026-12-24-run-shared-omp-auth-gateway-and-broker.md).
+This decision is extended by [2026-12-24-authenticate-task-pods-to-agent-proxy](./2026-12-24-authenticate-task-pods-to-agent-proxy.md).
 
 ## Status
 

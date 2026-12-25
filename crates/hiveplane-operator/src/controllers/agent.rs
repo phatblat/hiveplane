@@ -179,7 +179,13 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
 
     if network::needs_network_policy(agent) {
         let ctrl_target = ctx.proxy_settings.ctrl_egress_target();
-        let netpol = network::build_network_policy(agent, &namespace, &ctrl_target).await;
+        let netpol = network::build_network_policy(
+            agent,
+            &namespace,
+            &ctrl_target,
+            &ctx.proxy_settings.apiserver_egress_targets,
+        )
+        .await;
         netpol_api
             .patch(&netpol_name, &ssapply, &Patch::Apply(&netpol))
             .await?;
@@ -655,6 +661,11 @@ fn build_agent_env(agent: &Agent, agent_name: &str, namespace: &str) -> Vec<EnvV
         EnvVar {
             name: "OLLAMA_BASE_URL".into(),
             value: Some(format!("{}/ollama", proxy_base)),
+            ..Default::default()
+        },
+        EnvVar {
+            name: "OMP_PROXY_URL".into(),
+            value: Some(format!("{}/omp", proxy_base)),
             ..Default::default()
         },
     ]);

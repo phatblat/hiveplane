@@ -63,6 +63,24 @@ async fn main() -> Result<()> {
             );
         }
     };
+    let apiserver_egress_targets_raw =
+        match std::env::var(hiveplane_operator::context::APISERVER_EGRESS_TARGETS_ENV) {
+            Ok(raw) => Some(raw),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!(
+                    "{} must be valid UTF-8",
+                    hiveplane_operator::context::APISERVER_EGRESS_TARGETS_ENV
+                );
+            }
+        };
+    let k8s_service_host = std::env::var("KUBERNETES_SERVICE_HOST").ok();
+    let k8s_service_port = std::env::var("KUBERNETES_SERVICE_PORT").ok();
+    let apiserver_egress_targets = hiveplane_operator::context::parse_apiserver_egress_targets(
+        apiserver_egress_targets_raw.as_deref(),
+        k8s_service_host.as_deref(),
+        k8s_service_port.as_deref(),
+    )?;
     let client = Client::try_default().await?;
 
     let watch_namespaces_raw = std::env::var("WATCH_NAMESPACES")
@@ -176,6 +194,7 @@ async fn main() -> Result<()> {
         ctrl_namespace: operator_namespace,
         default_fail_mode,
         pricing_json,
+        apiserver_egress_targets,
     };
     let ctrl_shared_token = std::env::var("HIVEPLANE_CTRL_SHARED_TOKEN").ok();
     let ctrl_client = Arc::new(

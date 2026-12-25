@@ -16,4 +16,4 @@
 
 - Implements [2026-12-24-persistent-proxy-with-ephemeral-task-pods](../decisions/2026-12-24-persistent-proxy-with-ephemeral-task-pods.md).
 - Depends on `run-persistent-proxy-deployment-and-service-per-agent.md` and `authenticate-and-attribute-task-pods-in-proxy.md`.
-- Note: `examples/echo-agent` and the live kind scenarios will need an ephemeral one-shot mode (reading `/task/prompt` and exiting) to validate this path end-to-end.
+- Note: `examples/echo-agent`, `examples/omp-agent`, and the live kind scenarios will need an ephemeral one-shot mode (reading `/task/prompt` and exiting) to validate this path end-to-end.

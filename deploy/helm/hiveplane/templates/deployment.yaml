@@ -54,6 +54,19 @@ spec:
             - name: HIVEPLANE_PROXY_PRICING_JSON
               value: {{ toJson . | quote }}
             {{- end }}
+            {{- with .Values.sandbox.apiServerEndpoints }}
+            {{- if not (kindIs "slice" .) }}
+            {{- fail "sandbox.apiServerEndpoints must be a list of IP/CIDR[:port] strings" }}
+            {{- end }}
+            {{- range $ep := . }}
+            {{- $trimmed := trim (toString $ep) }}
+            {{- if or (eq $trimmed "") (contains "," $trimmed) }}
+            {{- fail (printf "sandbox.apiServerEndpoints entry %q must be non-empty and must not contain commas" $ep) }}
+            {{- end }}
+            {{- end }}
+            - name: HIVEPLANE_APISERVER_EGRESS_TARGETS
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.ctrl.sharedToken }}
             - name: HIVEPLANE_CTRL_SHARED_TOKEN
               valueFrom:

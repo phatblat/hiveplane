@@ -62,6 +62,12 @@ ctrl:
   networkPolicy:
     enabled: true
 
+sandbox:
+  # Additional Kubernetes apiserver IP/CIDR[:port] targets allowed in Agent sandbox
+  # NetworkPolicies (default port 6443). Required on post-DNAT CNIs (Cilium, Calico)
+  # where egress to kubernetes.default.svc hits the control-plane endpoint IP:6443.
+  apiServerEndpoints: []
+
 serviceAccount:
   name: hiveplane-operator
 
