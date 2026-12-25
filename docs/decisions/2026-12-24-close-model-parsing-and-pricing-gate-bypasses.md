@@ -40,3 +40,11 @@ Dispatching field selection by provider prevents cross-field shadowing between `
 
 - **Keep falling back from `model` to `modelId` on all providers. Rejected.** Allows a crafted `/omp` payload to shadow `modelId` with an allowed `model` value.
 - **Reject all `"unknown"` requests under `cost_limited`, including empty `GET` requests. Rejected.** Would break bodyless model-listing endpoints.
+
+## References
+
+- [2026-12-24-make-agent-budgets-hold](./2026-12-24-make-agent-budgets-hold.md) — parent budget enforcement decision.
+
+## Errata
+
+- 2026-12-24: The third Assumptions bullet overstated allowlist handling for non-`/omp` routes; only `/omp` bodyless `GET` requests bypass `allowedModels` (clause 4), while non-`/omp` bodyless requests are exempted from `cost_limited` (clause 3). The decision is unchanged.
