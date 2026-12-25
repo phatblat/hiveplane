@@ -698,6 +698,50 @@ async fn gemini_model_in_the_allowlist_passes() {
     mock.verify().await;
 }
 
+#[tokio::test]
+async fn gemini_double_encoded_and_repeated_models_paths_are_rejected_with_400() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let enforcement = CachedEnforcementState {
+        ctrl_connected: true,
+        allowed_models: vec!["flash".into()],
+        ..Default::default()
+    };
+    let config = Config {
+        gemini_base_url: Some(mock.uri()),
+        gemini_api_key: Some("test-key".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/gemini/v1beta/models/flash/%252e%252e/%252e%252e/models/pro:generateContent",
+        "/gemini/v1beta/models/flash%252fpro:generateContent",
+        "/gemini/v1beta/models/flash/models/pro:generateContent",
+    ] {
+        let resp = client
+            .post(format!("{base}{path}"))
+            .header("content-type", "application/json")
+            .body(r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            400,
+            "{path} must be rejected with 400 Bad Request"
+        );
+    }
+
+    mock.verify().await;
+}
+
 /// A closed-mode proxy that never heard from ctrl refuses requests.
 #[tokio::test]
 async fn closed_mode_refuses_before_ctrl_connects() {

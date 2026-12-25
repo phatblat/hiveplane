@@ -542,14 +542,15 @@ fn parse_model_name(
 ) -> Result<String, ProxyError> {
     if *provider == Provider::Gemini {
         // The upstream URL is this path, concatenated; characters that URL parsing reads as a
-        // fragment, query or dot segment would let it reach a different model than the one named.
-        if path.contains(['#', '?', '\\']) || path.split('/').any(|s| s == "." || s == "..") {
+        // percent-escape, fragment, query or dot segment would let it reach a different model
+        // than the one named.
+        if path.contains(['%', '#', '?', '\\']) || path.split('/').any(|s| s == "." || s == "..") {
             return Err(ProxyError::InvalidRequest(
-                "gemini request path must not contain #, ?, backslashes or dot segments"
+                "gemini request path must not contain %, #, ?, backslashes or dot segments"
                     .to_string(),
             ));
         }
-        if let Some(model) = gemini_model_from_path(path) {
+        if let Some(model) = gemini_model_from_path(path)? {
             return Ok(model);
         }
     }
@@ -591,11 +592,35 @@ fn parse_model_name(
     Ok("unknown".to_string())
 }
 
-/// The model in a Gemini URL path: `models/<model>[:<method>]`.
-fn gemini_model_from_path(path: &str) -> Option<String> {
-    let (_, rest) = path.rsplit_once("models/")?;
-    let model = rest.split([':', '/']).next()?;
-    (!model.is_empty()).then(|| model.to_string())
+/// The model in a Gemini URL path: `.../models/<model>[:<method>]`.
+fn gemini_model_from_path(path: &str) -> Result<Option<String>, ProxyError> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let mut models_indices = segments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &segment)| (segment == "models").then_some(index));
+
+    let Some(models_index) = models_indices.next() else {
+        return Ok(None);
+    };
+    if models_indices.next().is_some() {
+        return Err(ProxyError::InvalidRequest(
+            "gemini request path must not contain repeated `models` segments".to_string(),
+        ));
+    }
+
+    let Some(next) = segments.get(models_index + 1) else {
+        // Trailing `models` without a following segment (e.g. `GET /v1beta/models`)
+        // lists models rather than naming one.
+        return Ok(None);
+    };
+    let model = next.split(':').next().unwrap_or("");
+    if model.trim().is_empty() {
+        return Err(ProxyError::InvalidRequest(
+            "gemini request path must include a non-empty model after `models/`".to_string(),
+        ));
+    }
+    Ok(Some(model.to_string()))
 }
 
 fn path_allowed(path: &str, allowed_paths: &[String]) -> bool {
@@ -786,10 +811,71 @@ mod tests {
             "/v1beta/models/pro:generateContent?models/flash",
             "/v1beta/models/flash/../../models/pro:generateContent",
             "/v1beta/models/./pro:generateContent",
+            "v1beta/models/flash/%2e%2e/%2e%2e/models/pro:generateContent",
+            "v1beta/models/flash%2fpro:generateContent",
+            "v1beta/models/flash/%252e%252e/%252e%252e/models/pro:generateContent",
+            "v1beta/models/flash%252fpro:generateContent",
+            "v1beta/models/allowed/models/disallowed:generateContent",
+            "/v1beta/models/a/models/b",
+            "v1beta/models/",
+            "v1beta/models/:generateContent",
+        ] {
+            let err = parse_model_name(&Provider::Gemini, path, b"{}")
+                .expect_err(&format!("{path} should be refused"));
+            assert!(
+                matches!(err, ProxyError::InvalidRequest(_)),
+                "{path} should return InvalidRequest, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gemini_model_from_path_matches_only_exact_models_segment() {
+        assert_eq!(
+            gemini_model_from_path("v1beta/models/gemini-2.5-pro:generateContent")
+                .expect("valid v1beta path should parse"),
+            Some("gemini-2.5-pro".to_string())
+        );
+        assert_eq!(
+            gemini_model_from_path("/v1/models/gemini-2.0-flash:streamGenerateContent")
+                .expect("valid v1 path should parse"),
+            Some("gemini-2.0-flash".to_string())
+        );
+        assert_eq!(
+            gemini_model_from_path("v1beta/models").expect("list-models path should return None"),
+            None
+        );
+        assert_eq!(
+            gemini_model_from_path("v1beta/foo_models/allowed:generateContent")
+                .expect("suffix-only foo_models must not match models segment"),
+            None
+        );
+        assert_eq!(
+            parse_model_name(&Provider::Gemini, "v1beta/models", b"")
+                .expect("bodyless list-models should resolve to unknown"),
+            "unknown"
+        );
+        assert!(matches!(
+            parse_model_name(
+                &Provider::Gemini,
+                "v1beta/foo_models/allowed:generateContent",
+                br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+            ),
+            Err(ProxyError::InvalidRequest(_))
+        ));
+
+        for invalid_path in [
+            "v1beta/models/allowed/models/disallowed:generateContent",
+            "/v1beta/models/a/models/b",
+            "v1beta/models/",
+            "v1beta/models/:generateContent",
         ] {
             assert!(
-                parse_model_name(&Provider::Gemini, path, b"{}").is_err(),
-                "{path} should be refused"
+                matches!(
+                    gemini_model_from_path(invalid_path),
+                    Err(ProxyError::InvalidRequest(_))
+                ),
+                "{invalid_path} should return InvalidRequest"
             );
         }
     }
