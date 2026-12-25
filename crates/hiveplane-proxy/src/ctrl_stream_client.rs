@@ -29,6 +29,8 @@ pub struct CachedEnforcementState {
     pub safety_allowed_paths: Vec<String>,
     /// A cost budget is set, so a model without a price cannot be metered.
     pub cost_limited: bool,
+    /// Active throttle limit in requests per minute (`0` = not throttled).
+    pub throttle_requests_per_minute: u32,
     pub ctrl_connected: bool,
     pub disconnected_since: Option<Instant>,
 }
@@ -43,6 +45,7 @@ impl Default for CachedEnforcementState {
             fail_mode: "open".into(),
             safety_allowed_paths: vec![],
             cost_limited: false,
+            throttle_requests_per_minute: 0,
             ctrl_connected: false,
             disconnected_since: None,
         }
@@ -50,6 +53,20 @@ impl Default for CachedEnforcementState {
 }
 
 impl CachedEnforcementState {
+    /// Active throttle limit in requests per minute, or `0` when not throttled
+    /// or when fail-open has lifted enforcement after the disconnect grace period.
+    pub fn active_throttle_rpm(&self, grace_secs: u64) -> u32 {
+        if !self.ctrl_connected
+            && self
+                .disconnected_since
+                .is_none_or(|since| since.elapsed().as_secs() >= grace_secs)
+            && self.fail_mode != "closed"
+        {
+            return 0;
+        }
+        self.throttle_requests_per_minute
+    }
+
     /// Check if a request for `model` is allowed. Returns `None` to allow, or
     /// `Some(reason)` to block.
     pub fn check_allowed(&self, model: &str, grace_secs: u64) -> Option<String> {
@@ -334,6 +351,7 @@ async fn connect_and_stream(
                                 .map(|sc| sc.allowed_paths)
                                 .unwrap_or_default(),
                             cost_limited: s.cost_limited,
+                            throttle_requests_per_minute: s.throttle_requests_per_minute,
                             ctrl_connected: true,
                             disconnected_since: None,
                         });
@@ -502,6 +520,43 @@ mod tests {
             CachedEnforcementState::default().budget_remaining_cost_microdollars,
             i64::MAX
         );
+    }
+
+    #[test]
+    fn active_throttle_rpm_respects_connection_grace_and_fail_mode() {
+        let connected = CachedEnforcementState {
+            ctrl_connected: true,
+            throttle_requests_per_minute: 3,
+            ..Default::default()
+        };
+        assert_eq!(connected.active_throttle_rpm(30), 3);
+
+        let within_grace = CachedEnforcementState {
+            ctrl_connected: false,
+            disconnected_since: Some(Instant::now() - Duration::from_secs(5)),
+            fail_mode: "open".into(),
+            throttle_requests_per_minute: 3,
+            ..Default::default()
+        };
+        assert_eq!(within_grace.active_throttle_rpm(30), 3);
+
+        let after_grace_open = CachedEnforcementState {
+            ctrl_connected: false,
+            disconnected_since: Some(Instant::now() - Duration::from_secs(60)),
+            fail_mode: "open".into(),
+            throttle_requests_per_minute: 3,
+            ..Default::default()
+        };
+        assert_eq!(after_grace_open.active_throttle_rpm(30), 0);
+
+        let after_grace_closed = CachedEnforcementState {
+            ctrl_connected: false,
+            disconnected_since: Some(Instant::now() - Duration::from_secs(60)),
+            fail_mode: "closed".into(),
+            throttle_requests_per_minute: 3,
+            ..Default::default()
+        };
+        assert_eq!(after_grace_closed.active_throttle_rpm(30), 3);
     }
 
     #[test]

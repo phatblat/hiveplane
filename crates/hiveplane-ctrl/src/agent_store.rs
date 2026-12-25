@@ -53,6 +53,17 @@ impl fmt::Display for AgentKey {
     }
 }
 
+pub const DEFAULT_THROTTLE_REQUESTS_PER_MINUTE: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CtrlBudgetAction {
+    #[default]
+    Pause,
+    Alert,
+    Throttle,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentConfig {
     pub max_tokens_per_hour: Option<u64>,
@@ -60,8 +71,23 @@ pub struct AgentConfig {
     pub allowed_models: Vec<String>,
     pub safety_mode: String,
     pub fail_mode: String,
-    /// Whether a spent budget blocks traffic; `false` for `action: alert`.
-    pub budget_blocks: bool,
+    /// Action enforced once the hourly token or daily cost budget is spent.
+    pub budget_action: CtrlBudgetAction,
+    /// Maximum LLM requests per minute while throttled (`None` defaults to `1`).
+    pub throttle_requests_per_minute: Option<u32>,
+}
+
+impl AgentConfig {
+    pub fn effective_throttle_rpm(&self) -> u32 {
+        self.throttle_requests_per_minute
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_THROTTLE_REQUESTS_PER_MINUTE)
+    }
+
+    pub fn enforces_cost_pricing(&self) -> bool {
+        self.budget_action != CtrlBudgetAction::Alert
+            && self.max_cost_per_day_microdollars.is_some()
+    }
 }
 
 impl Default for AgentConfig {
@@ -72,7 +98,8 @@ impl Default for AgentConfig {
             allowed_models: vec![],
             safety_mode: "monitor".into(),
             fail_mode: "open".into(),
-            budget_blocks: true,
+            budget_action: CtrlBudgetAction::Pause,
+            throttle_requests_per_minute: None,
         }
     }
 }

@@ -379,3 +379,63 @@ fn is_task_timed_out_evaluates_elapsed_time_and_invalid_timestamps() {
     };
     assert_eq!(is_task_timed_out(&task, "task-a", &bad_status, 2000), None);
 }
+
+#[test]
+fn is_agent_paused_by_budget_only_matches_pause_action() {
+    use hiveplane_core::types::agent::{
+        AgentRuntime, AgentSpec, AgentStatus, AgentTemplateSpec, BudgetConfig,
+    };
+
+    let make_agent = |action: Option<BudgetAction>, status: BudgetStatusValue| {
+        let mut agent = Agent::new(
+            "agent-a",
+            AgentSpec {
+                template: AgentTemplateSpec {
+                    image: "img:v1".to_string(),
+                    runtime: AgentRuntime::Python,
+                    model: None,
+                    resources: None,
+                    security_context: None,
+                },
+                scaling: None,
+                scheduling: None,
+                budget: Some(BudgetConfig {
+                    max_tokens_per_hour: Some(10),
+                    max_cost_per_day: None,
+                    action,
+                    throttle_requests_per_minute: None,
+                    allowed_models: None,
+                    fail_mode: None,
+                }),
+                history_config: None,
+                safety: None,
+            },
+        );
+        agent.status = Some(AgentStatus {
+            budget_status: Some(status),
+            ..Default::default()
+        });
+        agent
+    };
+
+    assert!(is_agent_paused_by_budget(&make_agent(
+        Some(BudgetAction::Pause),
+        BudgetStatusValue::Exceeded
+    )));
+    assert!(is_agent_paused_by_budget(&make_agent(
+        None,
+        BudgetStatusValue::Exceeded
+    )));
+    assert!(!is_agent_paused_by_budget(&make_agent(
+        Some(BudgetAction::Throttle),
+        BudgetStatusValue::Exceeded
+    )));
+    assert!(!is_agent_paused_by_budget(&make_agent(
+        Some(BudgetAction::Alert),
+        BudgetStatusValue::Exceeded
+    )));
+    assert!(!is_agent_paused_by_budget(&make_agent(
+        Some(BudgetAction::Pause),
+        BudgetStatusValue::Ok
+    )));
+}

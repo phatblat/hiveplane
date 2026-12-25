@@ -227,13 +227,7 @@ fn approval_subject_allowed(approvers: &[String], subject: &str) -> bool {
     approvers.is_empty() || approvers.iter().any(|candidate| candidate == subject)
 }
 
-async fn agent_is_paused_by_budget(
-    client: &Client,
-    namespace: &str,
-    agent_name: &str,
-) -> Result<bool> {
-    let agents: Api<Agent> = Api::namespaced(client.clone(), namespace);
-    let agent = agents.get(agent_name).await?;
+fn is_agent_paused_by_budget(agent: &Agent) -> bool {
     let budget_exceeded = agent
         .status
         .as_ref()
@@ -244,9 +238,18 @@ async fn agent_is_paused_by_budget(
         .budget
         .as_ref()
         .and_then(|budget| budget.action.as_ref())
-        .map(|action| action != &BudgetAction::Alert)
-        .unwrap_or(true);
-    Ok(budget_exceeded && pause_action)
+        .is_none_or(|action| matches!(action, BudgetAction::Pause));
+    budget_exceeded && pause_action
+}
+
+async fn agent_is_paused_by_budget(
+    client: &Client,
+    namespace: &str,
+    agent_name: &str,
+) -> Result<bool> {
+    let agents: Api<Agent> = Api::namespaced(client.clone(), namespace);
+    let agent = agents.get(agent_name).await?;
+    Ok(is_agent_paused_by_budget(&agent))
 }
 
 /// Handle a task in the Pending state:

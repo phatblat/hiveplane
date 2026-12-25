@@ -592,7 +592,18 @@ spec:
         )
         .await?;
 
-    // Next task should be rejected once budget is exceeded.
+    let agent = scenario.get_json("agent", "budget-throttle-agent")?;
+    let desired_replicas = agent
+        .pointer("/status/desiredReplicas")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    if desired_replicas != 1 {
+        bail!(
+            "expected budget-throttle-agent desiredReplicas=1 (not paused), got {desired_replicas}"
+        );
+    }
+
+    // Next task should be rejected by proxy throttling while the Agent remains running.
     scenario.apply_yaml(&format!(
         r#"apiVersion: hiveplane.dev/v1alpha1
 kind: AgentTask

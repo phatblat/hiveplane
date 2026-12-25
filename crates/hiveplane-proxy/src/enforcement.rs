@@ -1,3 +1,7 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::{
     body::Body,
     http::{Response, StatusCode},
@@ -6,6 +10,85 @@ use axum::{
 use crate::ctrl_stream_client::{CachedEnforcementState, GRACE_SECS};
 use crate::metering::PriceTable;
 use crate::provider::Provider;
+
+const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_REQUESTS: usize = 10_000;
+
+/// Sliding-window rate limiter tracking forwarded LLM request timestamps over the last 60 seconds.
+#[derive(Debug, Default)]
+pub struct ThrottleLimiter {
+    timestamps: Mutex<VecDeque<Instant>>,
+}
+
+impl ThrottleLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a forwarded request if allowed under `limit_per_min` (`0` = unlimited).
+    /// Returns `Err(retry_after)` without recording the request when the limit is reached.
+    pub fn check_and_record(&self, limit_per_min: u32) -> Result<(), Duration> {
+        self.check_and_record_at(limit_per_min, Instant::now())
+    }
+
+    pub(crate) fn check_and_record_at(
+        &self,
+        limit_per_min: u32,
+        now: Instant,
+    ) -> Result<(), Duration> {
+        let mut timestamps = self
+            .timestamps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while let Some(&oldest) = timestamps.front() {
+            if now.saturating_duration_since(oldest) >= THROTTLE_WINDOW {
+                timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if limit_per_min > 0 && timestamps.len() >= limit_per_min as usize {
+            let blocking = timestamps[timestamps.len() - limit_per_min as usize];
+            let elapsed = now.saturating_duration_since(blocking);
+            let remaining = THROTTLE_WINDOW
+                .saturating_sub(elapsed)
+                .max(Duration::from_secs(1));
+            return Err(remaining);
+        }
+
+        if timestamps.len() >= MAX_TRACKED_REQUESTS {
+            timestamps.pop_front();
+        }
+        timestamps.push_back(now);
+        Ok(())
+    }
+}
+
+/// Enforce the active sliding-window throttle limit (if any) and record allowed requests.
+pub fn check_throttle(
+    state: &CachedEnforcementState,
+    limiter: &ThrottleLimiter,
+) -> Option<Response<Body>> {
+    let limit = state.active_throttle_rpm(GRACE_SECS);
+    let Err(retry_after) = limiter.check_and_record(limit) else {
+        return None;
+    };
+    Some(rate_limit_rejection_response(
+        "budget throttled: rate limit exceeded",
+        retry_after_seconds(retry_after),
+    ))
+}
+
+fn retry_after_seconds(retry_after: Duration) -> u64 {
+    let secs = retry_after.as_secs();
+    let ceil = if retry_after.subsec_nanos() > 0 {
+        secs.saturating_add(1)
+    } else {
+        secs
+    };
+    ceil.max(1)
+}
 
 /// Check enforcement state and return an HTTP rejection response, or None to allow.
 pub fn check_and_respond(state: &CachedEnforcementState, model: &str) -> Option<Response<Body>> {
@@ -50,11 +133,15 @@ pub fn refuse_unpriced(
 }
 
 fn enforcement_rejection_response(reason: &str) -> Response<Body> {
+    rate_limit_rejection_response(reason, 60)
+}
+
+fn rate_limit_rejection_response(reason: &str, retry_after_secs: u64) -> Response<Body> {
     let body = serde_json::json!({ "error": reason });
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header("content-type", "application/json")
-        .header("retry-after", "60")
+        .header("retry-after", retry_after_secs.to_string())
         .body(Body::from(body.to_string()))
         .unwrap_or_else(|_| {
             Response::builder()
@@ -169,5 +256,102 @@ mod tests {
         };
         let prices = PriceTable::embedded();
         assert!(refuse_unpriced(&state, &Provider::OpenAI, "unknown", false, &prices).is_none());
+    }
+
+    #[test]
+    fn throttle_limiter_enforces_sliding_window_and_retry_after() {
+        let limiter = ThrottleLimiter::new();
+        let start = Instant::now();
+
+        assert_eq!(limiter.check_and_record_at(2, start), Ok(()));
+        assert_eq!(
+            limiter.check_and_record_at(2, start + Duration::from_secs(10)),
+            Ok(())
+        );
+        // 3rd request at t=15s must be rejected; oldest is at t=0s, so 45s remain.
+        assert_eq!(
+            limiter.check_and_record_at(2, start + Duration::from_secs(15)),
+            Err(Duration::from_secs(45))
+        );
+        // Rejected request must not consume a slot; still blocked until t=60s.
+        assert_eq!(
+            limiter.check_and_record_at(2, start + Duration::from_secs(59)),
+            Err(Duration::from_secs(1))
+        );
+        // Once 60s window slides past t=0s, request is allowed again.
+        assert_eq!(
+            limiter.check_and_record_at(2, start + Duration::from_secs(60)),
+            Ok(())
+        );
+        // Next immediate request is blocked until t=10s + 60s = 70s (10s remaining).
+        assert_eq!(
+            limiter.check_and_record_at(2, start + Duration::from_secs(60)),
+            Err(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn throttle_limiter_counts_pre_throttle_requests_immediately() {
+        let limiter = ThrottleLimiter::new();
+        let start = Instant::now();
+
+        // Request forwarded before entering throttled state (limit == 0).
+        assert_eq!(limiter.check_and_record_at(0, start), Ok(()));
+        // Budget exceeds right after; with limit == 1, an immediate follow-up is throttled.
+        assert_eq!(
+            limiter.check_and_record_at(1, start + Duration::from_secs(5)),
+            Err(Duration::from_secs(55))
+        );
+        // After the 60s window passes, the next request succeeds.
+        assert_eq!(
+            limiter.check_and_record_at(1, start + Duration::from_secs(60)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn check_throttle_returns_429_with_retry_after_and_lifts_on_fail_open() {
+        let limiter = ThrottleLimiter::new();
+        let throttled = CachedEnforcementState {
+            throttle_requests_per_minute: 1,
+            ..connected_allow_all()
+        };
+
+        assert!(check_throttle(&throttled, &limiter).is_none());
+        let resp = check_throttle(&throttled, &limiter).expect("second request must be throttled");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let retry_after: u64 = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .expect("retry-after header")
+            .parse()
+            .expect("numeric retry-after");
+        assert!((1..=60).contains(&retry_after));
+
+        // Fail-open after disconnect grace period lifts throttling.
+        let fail_open = CachedEnforcementState {
+            ctrl_connected: false,
+            disconnected_since: Some(Instant::now() - Duration::from_secs(60)),
+            fail_mode: "open".into(),
+            throttle_requests_per_minute: 1,
+            ..Default::default()
+        };
+        assert!(check_throttle(&fail_open, &limiter).is_none());
+    }
+
+    #[test]
+    fn retry_after_seconds_rounds_up_with_minimum_one() {
+        assert_eq!(retry_after_seconds(Duration::ZERO), 1);
+        assert_eq!(retry_after_seconds(Duration::from_millis(100)), 1);
+        assert_eq!(retry_after_seconds(Duration::from_secs(1)), 1);
+        assert_eq!(retry_after_seconds(Duration::from_millis(1_001)), 2);
+        assert_eq!(retry_after_seconds(Duration::from_secs(60)), 60);
     }
 }

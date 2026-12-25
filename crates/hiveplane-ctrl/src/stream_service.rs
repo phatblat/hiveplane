@@ -14,7 +14,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::agent_store::{AgentConfig, AgentKey, AgentStore};
+use crate::agent_store::{AgentConfig, AgentKey, AgentStore, CtrlBudgetAction};
 use crate::auth::SharedToken;
 use crate::budget::BudgetLedger;
 use crate::workload_identity::{
@@ -399,8 +399,12 @@ fn build_enforcement_state(
     remaining_tokens: i64,
     remaining_cost_microdollars: i64,
 ) -> EnforcementState {
-    let allow_traffic =
-        !cfg.budget_blocks || (remaining_tokens > 0 && remaining_cost_microdollars > 0);
+    let budget_exceeded = remaining_tokens <= 0 || remaining_cost_microdollars <= 0;
+    let (allow_traffic, throttle_requests_per_minute) = match (cfg.budget_action, budget_exceeded) {
+        (CtrlBudgetAction::Pause, true) => (false, 0),
+        (CtrlBudgetAction::Throttle, true) => (true, cfg.effective_throttle_rpm()),
+        _ => (true, 0),
+    };
     EnforcementState {
         allow_traffic,
         budget_remaining_tokens: remaining_tokens,
@@ -412,7 +416,8 @@ fn build_enforcement_state(
             injection_mode: cfg.safety_mode.clone(),
             allowed_paths: vec![],
         }),
-        cost_limited: cfg.budget_blocks && cfg.max_cost_per_day_microdollars.is_some(),
+        cost_limited: cfg.enforces_cost_pricing(),
+        throttle_requests_per_minute,
     }
 }
 
@@ -1171,7 +1176,7 @@ mod tests {
                 &AgentKey::new("default", "agent"),
                 AgentConfig {
                     max_tokens_per_hour: Some(5),
-                    budget_blocks: false,
+                    budget_action: CtrlBudgetAction::Alert,
                     ..Default::default()
                 },
             )
@@ -1190,8 +1195,56 @@ mod tests {
         let state = next_state(&mut stream, Duration::from_secs(2)).await;
 
         assert!(state.allow_traffic);
+        assert_eq!(state.throttle_requests_per_minute, 0);
         assert!(state.budget_remaining_tokens < 0);
         drop(tx);
+    }
+
+    #[test]
+    fn throttle_action_emits_rate_limit_when_exceeded_and_zero_when_within_budget() {
+        let default_throttle = AgentConfig {
+            budget_action: CtrlBudgetAction::Throttle,
+            ..Default::default()
+        };
+        let within = build_enforcement_state(&default_throttle, 100, 1_000);
+        assert!(within.allow_traffic);
+        assert_eq!(within.throttle_requests_per_minute, 0);
+
+        let exceeded_tokens = build_enforcement_state(&default_throttle, 0, 1_000);
+        assert!(exceeded_tokens.allow_traffic);
+        assert_eq!(exceeded_tokens.throttle_requests_per_minute, 1);
+
+        let exceeded_cost = build_enforcement_state(&default_throttle, 100, -5);
+        assert!(exceeded_cost.allow_traffic);
+        assert_eq!(exceeded_cost.throttle_requests_per_minute, 1);
+
+        let custom_throttle = AgentConfig {
+            budget_action: CtrlBudgetAction::Throttle,
+            throttle_requests_per_minute: Some(5),
+            ..Default::default()
+        };
+        let custom_exceeded = build_enforcement_state(&custom_throttle, 0, 1_000);
+        assert!(custom_exceeded.allow_traffic);
+        assert_eq!(custom_exceeded.throttle_requests_per_minute, 5);
+
+        let zero_clamped = AgentConfig {
+            budget_action: CtrlBudgetAction::Throttle,
+            throttle_requests_per_minute: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_enforcement_state(&zero_clamped, 0, 1_000).throttle_requests_per_minute,
+            1
+        );
+
+        let paused = AgentConfig {
+            budget_action: CtrlBudgetAction::Pause,
+            throttle_requests_per_minute: Some(5),
+            ..Default::default()
+        };
+        let paused_exceeded = build_enforcement_state(&paused, 0, 1_000);
+        assert!(!paused_exceeded.allow_traffic);
+        assert_eq!(paused_exceeded.throttle_requests_per_minute, 0);
     }
 
     #[test]
@@ -1201,9 +1254,15 @@ mod tests {
             ..Default::default()
         };
         assert!(build_enforcement_state(&limited, 1, 1).cost_limited);
+        let throttle_limited = AgentConfig {
+            max_cost_per_day_microdollars: Some(1_000),
+            budget_action: CtrlBudgetAction::Throttle,
+            ..Default::default()
+        };
+        assert!(build_enforcement_state(&throttle_limited, 1, 1).cost_limited);
         let alert_only = AgentConfig {
             max_cost_per_day_microdollars: Some(1_000),
-            budget_blocks: false,
+            budget_action: CtrlBudgetAction::Alert,
             ..Default::default()
         };
         assert!(!build_enforcement_state(&alert_only, 1, 1).cost_limited);

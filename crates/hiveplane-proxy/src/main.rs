@@ -6,6 +6,7 @@ use tracing_subscriber::EnvFilter;
 use hiveplane_proxy::{
     config::Config,
     ctrl_stream_client::{self, CachedEnforcementState},
+    enforcement::ThrottleLimiter,
     metering::PriceTable,
     metrics_server::ProxyMetrics,
     router::{AppState, build_router},
@@ -39,6 +40,7 @@ async fn main() -> anyhow::Result<()> {
         metering_event_tx,
         task_runtime: Arc::clone(&task_runtime),
         price_table: Arc::new(PriceTable::from_env()?),
+        throttle_limiter: Arc::new(ThrottleLimiter::new()),
     });
 
     let app = build_router(Arc::clone(&app_state));

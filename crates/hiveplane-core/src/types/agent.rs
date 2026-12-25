@@ -437,9 +437,19 @@ pub struct BudgetConfig {
     #[serde(default)]
     pub max_cost_per_day: Option<f64>,
 
-    /// Action when budget is exceeded: pause, alert, throttle.
+    /// Action when budget is exceeded:
+    /// - `pause`: blocks all LLM traffic and scales replicas to `0` once exceeded.
+    /// - `alert`: logs warnings and never blocks traffic or scales down.
+    /// - `throttle`: keeps replicas running and rate-limits LLM requests in the proxy to
+    ///   `throttleRequestsPerMinute` (default `1`) per 60-second sliding window
+    ///   (`429 Too Many Requests` + `Retry-After`) while exceeded.
     #[serde(default)]
     pub action: Option<BudgetAction>,
+
+    /// Maximum LLM requests per minute enforced by the proxy once the budget is exceeded
+    /// when `action: throttle` is configured. Defaults to `1` when unset.
+    #[serde(default)]
+    pub throttle_requests_per_minute: Option<u32>,
 
     /// Allowlist of model names permitted for this agent. If None, all models are allowed.
     #[serde(default)]
@@ -485,9 +495,14 @@ impl std::str::FromStr for FailMode {
 #[derive(Deserialize, Serialize, Clone, Debug, Default, JsonSchema, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum BudgetAction {
+    /// Blocks all LLM traffic and scales replicas to `0` once exceeded.
     #[default]
     Pause,
+    /// Logs warnings and never blocks traffic or scales down.
     Alert,
+    /// Keeps replicas running and rate-limits LLM requests in the proxy to
+    /// `throttleRequestsPerMinute` (default `1`) per 60-second sliding window
+    /// (`429 Too Many Requests` + `Retry-After`) while exceeded.
     Throttle,
 }
 

@@ -161,6 +161,10 @@ pub async fn forward_request(
         return Ok(resp);
     }
 
+    if let Some(resp) = crate::enforcement::check_throttle(&enforcement, &state.throttle_limiter) {
+        return Ok(resp);
+    }
+
     // Inject stream_options for OpenAI streaming requests so usage appears in terminal chunk
     let body_bytes = if *provider == Provider::OpenAI {
         if let Some(mutated) = metering::inject_openai_stream_options(&body_bytes) {

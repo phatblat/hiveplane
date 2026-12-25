@@ -76,6 +76,7 @@ mod agent_stream_tests {
                     allowed_paths: vec!["/v1/chat/completions".into()],
                 }),
                 cost_limited: true,
+                throttle_requests_per_minute: 5,
             })),
         });
     }
