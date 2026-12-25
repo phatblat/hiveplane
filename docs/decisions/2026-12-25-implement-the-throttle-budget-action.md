@@ -57,3 +57,7 @@ Enforcing a proxy-side sliding-window request rate limit (returning `429 Too Man
 ## References
 
 - [2026-12-24-make-agent-budgets-hold](./2026-12-24-make-agent-budgets-hold.md) — parent decision whose clause 4 previously grouped `throttle` with `pause`.
+
+## Errata
+
+- 2026-12-25: `spec.budget.throttleRequestsPerMinute` is capped at `MAX_THROTTLE_REQUESTS_PER_MINUTE = 10_000` (matching the 10,000-entry proxy window bound) in both admission and `ctrl` HTTP validation, `ctrl` rejects unknown `budget.action` strings with `400`, and bodyless `GET /omp/...` model-discovery requests skip the throttle limiter so 1-RPM throttling does not starve `omp` turns. The decision is unchanged.

@@ -82,6 +82,7 @@ impl AgentConfig {
         self.throttle_requests_per_minute
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_THROTTLE_REQUESTS_PER_MINUTE)
+            .min(hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE)
     }
 
     pub fn enforces_cost_pricing(&self) -> bool {

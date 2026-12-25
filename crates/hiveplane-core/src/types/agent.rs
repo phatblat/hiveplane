@@ -426,6 +426,10 @@ pub struct SchedulingConfig {
     pub node_selector: Option<BTreeMap<String, String>>,
 }
 
+/// Upper bound on `spec.budget.throttleRequestsPerMinute`, matching the proxy's
+/// sliding-window tracking capacity.
+pub const MAX_THROTTLE_REQUESTS_PER_MINUTE: u32 = 10_000;
+
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetConfig {

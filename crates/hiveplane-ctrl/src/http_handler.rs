@@ -98,19 +98,20 @@ async fn put_agent_config(
         Err(_) => return StatusCode::BAD_REQUEST,
     };
 
-    if body
+    if let Some(rpm) = body
         .budget
         .as_ref()
         .and_then(|b| b.throttle_requests_per_minute)
-        == Some(0)
+        && !(1..=hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE).contains(&rpm)
     {
         return StatusCode::BAD_REQUEST;
     }
 
     let budget_action = match body.budget.as_ref().and_then(|b| b.action.as_deref()) {
+        None | Some("pause") => CtrlBudgetAction::Pause,
         Some("alert") => CtrlBudgetAction::Alert,
         Some("throttle") => CtrlBudgetAction::Throttle,
-        _ => CtrlBudgetAction::Pause,
+        Some(_) => return StatusCode::BAD_REQUEST,
     };
 
     let config = AgentConfig {
@@ -516,5 +517,37 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {method} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn put_config_rejects_unknown_budget_action_and_excessive_throttle_rpm() {
+        let store = make_store().await;
+        let app = router(Arc::clone(&store));
+
+        for payload in [
+            r#"{"budget":{"action":"throtlle"}}"#,
+            r#"{"budget":{"action":"Throttle"}}"#,
+            r#"{"budget":{"action":"throttle","throttle_requests_per_minute":10001}}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/agents/default/agent-bad/config")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {payload}");
+        }
+        assert!(
+            store
+                .get(&AgentKey::new("default", "agent-bad"))
+                .await
+                .is_none()
+        );
     }
 }

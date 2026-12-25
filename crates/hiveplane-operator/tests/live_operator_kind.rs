@@ -592,6 +592,56 @@ spec:
         )
         .await?;
 
+    // Submit two back-to-back tasks while exceeded so at least one deterministically hits
+    // the 1-RPM sliding window even if the 30s reconcile wait overlapped with task-1's window.
+    let mut saw_throttled_failure = false;
+    for task_name in ["throttle-task-2", "throttle-task-3"] {
+        scenario.apply_yaml(&format!(
+            r#"apiVersion: hiveplane.dev/v1alpha1
+kind: AgentTask
+metadata:
+  name: {task_name}
+  namespace: {namespace}
+spec:
+  agentRef: budget-throttle-agent
+  input:
+    prompt: "This should be throttled."
+  timeout: 2m
+  retries: 0
+"#,
+            namespace = scenario.namespace()
+        ))?;
+
+        let phase = scenario
+            .wait_for(
+                &format!("{task_name} reaches terminal phase"),
+                Duration::from_secs(120),
+                Duration::from_secs(2),
+                || {
+                    let task = scenario.get_json("agenttask", task_name)?;
+                    let phase = task
+                        .pointer("/status/phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if matches!(phase.as_str(), "Succeeded" | "Failed") {
+                        Ok(Some(phase))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .await?;
+        if phase == "Failed" {
+            saw_throttled_failure = true;
+            break;
+        }
+    }
+    if !saw_throttled_failure {
+        bail!("expected at least one back-to-back task to fail from proxy throttling");
+    }
+
+    // Verify after follow-up tasks (post-exceeded reconcile) that the Agent stayed at 1 replica.
     let agent = scenario.get_json("agent", "budget-throttle-agent")?;
     let desired_replicas = agent
         .pointer("/status/desiredReplicas")
@@ -602,32 +652,6 @@ spec:
             "expected budget-throttle-agent desiredReplicas=1 (not paused), got {desired_replicas}"
         );
     }
-
-    // Next task should be rejected by proxy throttling while the Agent remains running.
-    scenario.apply_yaml(&format!(
-        r#"apiVersion: hiveplane.dev/v1alpha1
-kind: AgentTask
-metadata:
-  name: throttle-task-2
-  namespace: {namespace}
-spec:
-  agentRef: budget-throttle-agent
-  input:
-    prompt: "This should be throttled."
-  timeout: 2m
-  retries: 0
-"#,
-        namespace = scenario.namespace()
-    ))?;
-
-    scenario
-        .wait_for_phase(
-            "agenttask",
-            "throttle-task-2",
-            "Failed",
-            Duration::from_secs(120),
-        )
-        .await?;
 
     Ok(())
 }

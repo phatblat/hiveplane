@@ -128,12 +128,13 @@ pub async fn forward_request(
 
     // Pre-flight enforcement gate — checks CachedEnforcementState from ctrl.
     let mut enforcement = state.enforcement.borrow().clone();
-    if *provider == Provider::OmpGateway
+    let is_omp_model_discovery = *provider == Provider::OmpGateway
         && method == axum::http::Method::GET
-        && body_bytes.is_empty()
-    {
+        && body_bytes.is_empty();
+    if is_omp_model_discovery {
         // omp lists the gateway's models with a bodyless GET before its first turn. It names
-        // no model, so the allowlist has nothing to check; the budget gate still applies.
+        // no model, so the allowlist has nothing to check; pause/fail-closed still apply,
+        // while the throttle rate limiter skips discovery so a 1-RPM limit does not starve turns.
         enforcement.allowed_models.clear();
     }
     if let Some(resp) = crate::enforcement::check_and_respond(&enforcement, &model_name) {
@@ -161,7 +162,10 @@ pub async fn forward_request(
         return Ok(resp);
     }
 
-    if let Some(resp) = crate::enforcement::check_throttle(&enforcement, &state.throttle_limiter) {
+    if !is_omp_model_discovery
+        && let Some(resp) =
+            crate::enforcement::check_throttle(&enforcement, &state.throttle_limiter)
+    {
         return Ok(resp);
     }
 

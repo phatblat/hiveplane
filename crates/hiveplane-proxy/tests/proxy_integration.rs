@@ -1816,3 +1816,64 @@ async fn disallowed_model_rejection_does_not_consume_throttle_slot() {
 
     mock.verify().await;
 }
+
+#[tokio::test]
+async fn omp_model_discovery_get_does_not_consume_throttle_slot() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/pi/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"models":[]}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/pi/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let enforcement = CachedEnforcementState {
+        throttle_requests_per_minute: 1,
+        ..allow_all_enforcement()
+    };
+    let config = Config {
+        omp_gateway_base_url: Some(mock.uri()),
+        omp_gateway_api_key: Some("omp-client-token".into()),
+        ..Config::default()
+    };
+    let (base, _handle) = spawn_proxy_with_enforcement(config, enforcement).await;
+    let client = reqwest::Client::new();
+
+    // Bodyless GET model discovery must pass without burning the 1-RPM throttle slot.
+    let discovery = client
+        .get(format!("{base}/omp/v1/pi/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(discovery.status(), 200);
+
+    // First actual turn succeeds.
+    let turn_1 = client
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("content-type", "application/json")
+        .body(r#"{"modelId":"anthropic/claude-sonnet-5","context":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn_1.status(), 200);
+
+    // Immediate second turn hits the 1-RPM throttle limit.
+    let turn_2 = client
+        .post(format!("{base}/omp/v1/pi/stream"))
+        .header("content-type", "application/json")
+        .body(r#"{"modelId":"anthropic/claude-sonnet-5","context":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn_2.status(), 429);
+    let body = turn_2.text().await.unwrap();
+    assert!(body.contains("budget throttled"), "{body}");
+
+    mock.verify().await;
+}

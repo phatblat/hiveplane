@@ -12,7 +12,8 @@ use crate::metering::PriceTable;
 use crate::provider::Provider;
 
 const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
-const MAX_TRACKED_REQUESTS: usize = 10_000;
+const MAX_TRACKED_REQUESTS: usize =
+    hiveplane_core::types::agent::MAX_THROTTLE_REQUESTS_PER_MINUTE as usize;
 
 /// Sliding-window rate limiter tracking forwarded LLM request timestamps over the last 60 seconds.
 #[derive(Debug, Default)]
@@ -48,8 +49,9 @@ impl ThrottleLimiter {
             }
         }
 
-        if limit_per_min > 0 && timestamps.len() >= limit_per_min as usize {
-            let blocking = timestamps[timestamps.len() - limit_per_min as usize];
+        let effective_limit = (limit_per_min as usize).min(MAX_TRACKED_REQUESTS);
+        if effective_limit > 0 && timestamps.len() >= effective_limit {
+            let blocking = timestamps[timestamps.len() - effective_limit];
             let elapsed = now.saturating_duration_since(blocking);
             let remaining = THROTTLE_WINDOW
                 .saturating_sub(elapsed)
@@ -353,5 +355,21 @@ mod tests {
         assert_eq!(retry_after_seconds(Duration::from_secs(1)), 1);
         assert_eq!(retry_after_seconds(Duration::from_millis(1_001)), 2);
         assert_eq!(retry_after_seconds(Duration::from_secs(60)), 60);
+    }
+
+    #[test]
+    fn throttle_limiter_clamps_limit_above_tracking_capacity() {
+        let limiter = ThrottleLimiter::new();
+        let now = Instant::now();
+        {
+            let mut guard = limiter.timestamps.lock().unwrap();
+            for _ in 0..MAX_TRACKED_REQUESTS {
+                guard.push_back(now);
+            }
+        }
+        assert_eq!(
+            limiter.check_and_record_at(u32::MAX, now),
+            Err(Duration::from_secs(60))
+        );
     }
 }
