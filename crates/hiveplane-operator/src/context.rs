@@ -11,10 +11,27 @@ use crate::metrics::Metrics;
 pub struct ProxySettings {
     /// ctrl's gRPC URL; the proxy's `HIVEPLANE_CTRL_ADDRESS`.
     pub ctrl_grpc_url: String,
+    /// Namespace where `hiveplane-ctrl` runs (used for sandbox egress NetworkPolicies).
+    pub ctrl_namespace: String,
     /// Fail mode for Agents that set no `spec.budget.failMode`.
     pub default_fail_mode: FailMode,
     /// Chart `proxy.pricing` as a JSON price map; the proxy's `HIVEPLANE_PRICING_JSON`.
     pub pricing_json: Option<String>,
+}
+
+impl ProxySettings {
+    /// Target namespace and TCP port for sandbox egress to `hiveplane-ctrl`.
+    pub fn ctrl_egress_target(&self) -> crate::sandbox::network::CtrlEgressTarget {
+        let namespace = match self.ctrl_namespace.trim() {
+            "" => "hiveplane".to_string(),
+            ns => ns.to_string(),
+        };
+        let port = reqwest::Url::parse(&self.ctrl_grpc_url)
+            .ok()
+            .and_then(|url| url.port())
+            .unwrap_or(hiveplane_core::ctrl::GRPC_PORT);
+        crate::sandbox::network::CtrlEgressTarget { namespace, port }
+    }
 }
 
 /// Env var through which Helm passes `proxy.pricing` to the operator.
@@ -74,5 +91,36 @@ mod tests {
                 "error for {bad} should name {PROXY_PRICING_JSON_ENV}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ctrl_egress_target_defaults_to_hiveplane_and_grpc_port() {
+        let target = ProxySettings::default().ctrl_egress_target();
+        assert_eq!(target.namespace, "hiveplane");
+        assert_eq!(target.port, hiveplane_core::ctrl::GRPC_PORT);
+    }
+
+    #[test]
+    fn ctrl_egress_target_uses_custom_namespace_and_port() {
+        let settings = ProxySettings {
+            ctrl_grpc_url: "http://hiveplane-ctrl.custom-ns.svc.cluster.local:19090".to_string(),
+            ctrl_namespace: "custom-ns".to_string(),
+            ..Default::default()
+        };
+        let target = settings.ctrl_egress_target();
+        assert_eq!(target.namespace, "custom-ns");
+        assert_eq!(target.port, 19090);
+    }
+
+    #[test]
+    fn ctrl_egress_target_falls_back_on_blank_namespace_and_missing_port() {
+        let settings = ProxySettings {
+            ctrl_grpc_url: "http://hiveplane-ctrl.custom-ns.svc.cluster.local".to_string(),
+            ctrl_namespace: "  \t ".to_string(),
+            ..Default::default()
+        };
+        let target = settings.ctrl_egress_target();
+        assert_eq!(target.namespace, "hiveplane");
+        assert_eq!(target.port, hiveplane_core::ctrl::GRPC_PORT);
     }
 }

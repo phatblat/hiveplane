@@ -34,6 +34,13 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{Resource, ResourceExt};
 use tracing::{info, warn};
 
+/// Target namespace and TCP port for egress to `hiveplane-ctrl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CtrlEgressTarget {
+    pub namespace: String,
+    pub port: u16,
+}
+
 /// Determines whether a NetworkPolicy should be created for the given agent.
 pub fn needs_network_policy(agent: &Agent) -> bool {
     match &agent.spec.template.security_context {
@@ -48,7 +55,11 @@ pub fn needs_network_policy(agent: &Agent) -> bool {
 ///
 /// The policy targets pods via the `hiveplane.dev/agent` label selector, so it
 /// applies to all pods in the agent Deployment.
-pub async fn build_network_policy(agent: &Agent, namespace: &str) -> NetworkPolicy {
+pub async fn build_network_policy(
+    agent: &Agent,
+    namespace: &str,
+    ctrl_target: &CtrlEgressTarget,
+) -> NetworkPolicy {
     let agent_name = agent.name_any();
     let policy_name = format!("agent-{}-netpol", agent_name);
 
@@ -58,7 +69,7 @@ pub async fn build_network_policy(agent: &Agent, namespace: &str) -> NetworkPoli
         .security_context
         .clone()
         .unwrap_or_default();
-    let egress_rules = build_egress_rules(&security).await;
+    let egress_rules = build_egress_rules(&security, ctrl_target).await;
 
     let owner_ref = OwnerReference {
         api_version: Agent::api_version(&()).to_string(),
@@ -101,13 +112,19 @@ pub async fn build_network_policy(agent: &Agent, namespace: &str) -> NetworkPoli
 }
 
 /// Build egress rules based on the security context.
-async fn build_egress_rules(security: &AgentSecurityContext) -> Vec<NetworkPolicyEgressRule> {
+async fn build_egress_rules(
+    security: &AgentSecurityContext,
+    ctrl_target: &CtrlEgressTarget,
+) -> Vec<NetworkPolicyEgressRule> {
     let mut rules = Vec::new();
 
     // Rule 1: Always allow DNS (UDP+TCP 53), but only to known cluster DNS pods.
     rules.push(dns_egress_rule());
 
-    // Rule 2: Resolve allowed endpoints to IP-based egress rules.
+    // Rule 2: Always allow the proxy sidecar to reach hiveplane-ctrl gRPC.
+    rules.push(ctrl_egress_rule(ctrl_target));
+
+    // Rule 3: Resolve allowed endpoints to IP-based egress rules.
     // There is no implicit cluster-wide egress allow-list anymore; Basic mode
     // must also declare concrete destinations via `allowed_endpoints`.
     if !security.allowed_endpoints.is_empty() {
@@ -116,6 +133,34 @@ async fn build_egress_rules(security: &AgentSecurityContext) -> Vec<NetworkPolic
     }
 
     rules
+}
+
+/// Allow egress from the agent pod (proxy sidecar) to `hiveplane-ctrl` gRPC.
+fn ctrl_egress_rule(target: &CtrlEgressTarget) -> NetworkPolicyEgressRule {
+    NetworkPolicyEgressRule {
+        ports: Some(vec![NetworkPolicyPort {
+            protocol: Some("TCP".to_string()),
+            port: Some(IntOrString::Int(i32::from(target.port))),
+            ..Default::default()
+        }]),
+        to: Some(vec![NetworkPolicyPeer {
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([(
+                    "kubernetes.io/metadata.name".to_string(),
+                    target.namespace.clone(),
+                )])),
+                ..Default::default()
+            }),
+            pod_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([(
+                    "app.kubernetes.io/name".to_string(),
+                    "hiveplane-ctrl".to_string(),
+                )])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
+    }
 }
 
 /// Allow DNS resolution (kube-dns / CoreDNS).
@@ -348,14 +393,63 @@ mod tests {
         assert!(result.is_empty());
     }
 
+    fn default_ctrl_target() -> CtrlEgressTarget {
+        CtrlEgressTarget {
+            namespace: "hiveplane".to_string(),
+            port: hiveplane_core::ctrl::GRPC_PORT,
+        }
+    }
+
+    #[test]
+    fn test_ctrl_egress_rule_targets_ctrl_pod_and_port() {
+        let target = CtrlEgressTarget {
+            namespace: "custom-hp".to_string(),
+            port: 19090,
+        };
+        let rule = ctrl_egress_rule(&target);
+
+        let ports = rule.ports.expect("ctrl rule should have ports");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].protocol.as_deref(), Some("TCP"));
+        assert_eq!(ports[0].port, Some(IntOrString::Int(19090)));
+
+        let peers = rule.to.expect("ctrl rule should have peers");
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].ip_block.is_none());
+        assert_eq!(
+            peers[0]
+                .namespace_selector
+                .as_ref()
+                .and_then(|s| s.match_labels.as_ref())
+                .and_then(|m| m.get("kubernetes.io/metadata.name"))
+                .map(String::as_str),
+            Some("custom-hp")
+        );
+        assert_eq!(
+            peers[0]
+                .pod_selector
+                .as_ref()
+                .and_then(|s| s.match_labels.as_ref())
+                .and_then(|m| m.get("app.kubernetes.io/name"))
+                .map(String::as_str),
+            Some("hiveplane-ctrl")
+        );
+    }
+
     #[tokio::test]
     async fn test_basic_mode_has_no_implicit_cluster_internal_egress() {
         let security = AgentSecurityContext {
             sandbox_level: SandboxLevel::Basic,
             ..Default::default()
         };
-        let rules = build_egress_rules(&security).await;
-        assert_eq!(rules.len(), 1);
+        let rules = build_egress_rules(&security, &default_ctrl_target()).await;
+        // DNS + narrow ctrl gRPC only; no broad cluster CIDR IPBlock rule.
+        assert_eq!(rules.len(), 2);
+        assert!(
+            rules
+                .iter()
+                .all(|rule| { rule.to.iter().flatten().all(|peer| peer.ip_block.is_none()) })
+        );
     }
 
     #[tokio::test]
@@ -364,8 +458,45 @@ mod tests {
             sandbox_level: SandboxLevel::Strict,
             ..Default::default()
         };
-        let rules = build_egress_rules(&security).await;
-        // Should have only DNS rule (no allowed endpoints specified)
-        assert_eq!(rules.len(), 1);
+        let rules = build_egress_rules(&security, &default_ctrl_target()).await;
+        // DNS + narrow ctrl gRPC only (no allowed endpoints specified).
+        assert_eq!(rules.len(), 2);
+        assert!(
+            rules
+                .iter()
+                .all(|rule| { rule.to.iter().flatten().all(|peer| peer.ip_block.is_none()) })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_build_network_policy_includes_dns_ctrl_and_allowed_endpoints() {
+        let agent = make_agent_fixture(Some(AgentSecurityContext {
+            sandbox_level: SandboxLevel::Basic,
+            allowed_endpoints: vec!["1.2.3.4".to_string()],
+            ..Default::default()
+        }));
+        let target = CtrlEgressTarget {
+            namespace: "custom-hp".to_string(),
+            port: 19090,
+        };
+        let policy = build_network_policy(&agent, "tenant-a", &target).await;
+        let egress = policy
+            .spec
+            .expect("NetworkPolicy should have spec")
+            .egress
+            .expect("NetworkPolicy should have egress rules");
+
+        assert_eq!(egress.len(), 3);
+        assert_eq!(egress[0], dns_egress_rule());
+        assert_eq!(egress[1], ctrl_egress_rule(&target));
+        let endpoint_peers = egress[2]
+            .to
+            .as_ref()
+            .expect("endpoint rule should have peers");
+        assert_eq!(endpoint_peers.len(), 1);
+        assert_eq!(
+            endpoint_peers[0].ip_block.as_ref().map(|b| b.cidr.as_str()),
+            Some("1.2.3.4/32")
+        );
     }
 }

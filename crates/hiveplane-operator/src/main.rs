@@ -148,8 +148,11 @@ async fn main() -> Result<()> {
 
     // Build the ctrl HTTP client for pushing agent config to hiveplane-ctrl.
     // HIVEPLANE_OPERATOR_NAMESPACE is set by Helm to {{ .Release.Namespace }}.
-    let operator_namespace =
-        std::env::var("HIVEPLANE_OPERATOR_NAMESPACE").unwrap_or_else(|_| "hiveplane".to_string());
+    let operator_namespace = std::env::var("HIVEPLANE_OPERATOR_NAMESPACE")
+        .ok()
+        .map(|ns| ns.trim().to_string())
+        .filter(|ns| !ns.is_empty())
+        .unwrap_or_else(|| "hiveplane".to_string());
     let ctrl_base_url = std::env::var("HIVEPLANE_CTRL_ADDRESS").unwrap_or_else(|_| {
         format!(
             "http://hiveplane-ctrl.{operator_namespace}.svc.cluster.local:{}",
@@ -170,6 +173,7 @@ async fn main() -> Result<()> {
     };
     let proxy_settings = hiveplane_operator::context::ProxySettings {
         ctrl_grpc_url,
+        ctrl_namespace: operator_namespace,
         default_fail_mode,
         pricing_json,
     };
