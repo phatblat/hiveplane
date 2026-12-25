@@ -812,10 +812,15 @@ fn build_proxy_env(
                 ..Default::default()
             });
         }
-        if let Some(base_url) = &model.base_url {
+        if let Some(base_url) = model
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             proxy_env.push(EnvVar {
                 name: format!("{prefix}_BASE_URL"),
-                value: Some(base_url.clone()),
+                value: Some(base_url.to_string()),
                 ..Default::default()
             });
         }

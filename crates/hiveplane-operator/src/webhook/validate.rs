@@ -1,4 +1,4 @@
-use hiveplane_core::types::agent::AgentSpec;
+use hiveplane_core::types::agent::{AgentSpec, ModelConfig, Provider};
 use hiveplane_core::types::task::AgentTaskSpec;
 
 /// Validate an `AgentSpec` and return all field-level errors.
@@ -9,25 +9,11 @@ pub fn validate_agent(spec: &AgentSpec) -> Vec<String> {
         errors.push("spec.template.image: must not be empty".to_string());
     }
 
-    if let Some(model) = &spec.template.model
-        && model.name.trim().is_empty()
-    {
-        errors.push("spec.template.model.name: must not be empty".to_string());
-    }
-
-    if let Some(model) = &spec.template.model
-        && model.provider == hiveplane_core::types::agent::Provider::Omp
-        && model
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_none()
-    {
-        errors.push(
-            "spec.template.model.baseUrl: required for provider `omp` (the auth-gateway URL)"
-                .to_string(),
-        );
+    if let Some(model) = &spec.template.model {
+        if model.name.trim().is_empty() {
+            errors.push("spec.template.model.name: must not be empty".to_string());
+        }
+        validate_model_base_url(model, &mut errors);
     }
 
     if let Some(history) = &spec.history_config
@@ -71,6 +57,68 @@ pub fn validate_agent(spec: &AgentSpec) -> Vec<String> {
     }
 
     errors
+}
+
+fn validate_model_base_url(model: &ModelConfig, errors: &mut Vec<String>) {
+    let Some(raw) = model.base_url.as_deref() else {
+        if model.provider == Provider::Omp {
+            errors.push(
+                "spec.template.model.baseUrl: required for provider `omp` (the auth-gateway URL)"
+                    .to_string(),
+            );
+        }
+        return;
+    };
+
+    if matches!(model.provider, Provider::Ollama | Provider::Custom(_)) {
+        errors.push(format!(
+            "spec.template.model.baseUrl: not supported for provider `{}`",
+            model.provider
+        ));
+        return;
+    }
+
+    if raw.trim().is_empty() {
+        let message = if model.provider == Provider::Omp {
+            "spec.template.model.baseUrl: required for provider `omp` (the auth-gateway URL)"
+        } else {
+            "spec.template.model.baseUrl: must not be empty"
+        };
+        errors.push(message.to_string());
+        return;
+    }
+
+    if raw.trim() != raw || raw.chars().any(char::is_whitespace) {
+        errors.push(
+            "spec.template.model.baseUrl: must not contain leading, trailing, or embedded whitespace"
+                .to_string(),
+        );
+        return;
+    }
+
+    if raw.chars().any(char::is_control) {
+        errors.push("spec.template.model.baseUrl: must not contain control characters".to_string());
+        return;
+    }
+
+    match reqwest::Url::parse(raw) {
+        Err(_) => {
+            errors.push(
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL".to_string(),
+            );
+        }
+        Ok(url)
+            if !matches!(url.scheme(), "http" | "https")
+                || url.cannot_be_a_base()
+                || url.host_str().is_none_or(str::is_empty) =>
+        {
+            errors.push(
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL with a host"
+                    .to_string(),
+            );
+        }
+        Ok(_) => {}
+    }
 }
 
 /// Validate an `AgentTaskSpec` and return all field-level errors.
@@ -307,6 +355,173 @@ mod tests {
                         == "spec.budget.allowedModels[0]: must not contain control characters"),
                 "expected control character error for `{bad_model:?}`, got: {errors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn valid_model_base_urls_pass_for_supported_providers() {
+        let providers = [
+            Provider::OpenAI,
+            Provider::Anthropic,
+            Provider::Google,
+            Provider::Omp,
+        ];
+        let urls = [
+            "http://host.docker.internal:4000",
+            "https://api.example.com/v1",
+        ];
+
+        for provider in providers {
+            for url in urls {
+                let mut spec = minimal_agent_spec("img:v1");
+                spec.template.model = Some(ModelConfig {
+                    profile_ref: None,
+                    provider: provider.clone(),
+                    name: "test-model".to_string(),
+                    secret_ref: None,
+                    base_url: Some(url.to_string()),
+                });
+                let errors = validate_agent(&spec);
+                assert!(
+                    errors.is_empty(),
+                    "expected `{url}` to pass for `{provider}`, got: {errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blank_model_base_url_fails() {
+        for blank in ["", "   "] {
+            let mut openai = minimal_agent_spec("img:v1");
+            openai.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider: Provider::OpenAI,
+                name: "gpt-4o".to_string(),
+                secret_ref: None,
+                base_url: Some(blank.to_string()),
+            });
+            let errors = validate_agent(&openai);
+            assert_eq!(
+                errors,
+                vec!["spec.template.model.baseUrl: must not be empty"]
+            );
+
+            let mut omp = minimal_agent_spec("img:v1");
+            omp.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider: Provider::Omp,
+                name: "anthropic/claude-sonnet-5".to_string(),
+                secret_ref: None,
+                base_url: Some(blank.to_string()),
+            });
+            let errors = validate_agent(&omp);
+            assert_eq!(
+                errors,
+                vec![
+                    "spec.template.model.baseUrl: required for provider `omp` (the auth-gateway URL)"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_in_model_base_url_fails() {
+        for bad_url in [
+            " https://api.example.com",
+            "https://api.example.com ",
+            "https://api.example.com /v1",
+            "https://api.example.com\n",
+        ] {
+            let mut spec = minimal_agent_spec("img:v1");
+            spec.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider: Provider::OpenAI,
+                name: "gpt-4o".to_string(),
+                secret_ref: None,
+                base_url: Some(bad_url.to_string()),
+            });
+            let errors = validate_agent(&spec);
+            assert_eq!(
+                errors,
+                vec![
+                    "spec.template.model.baseUrl: must not contain leading, trailing, or embedded whitespace"
+                ],
+                "unexpected errors for `{bad_url:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn control_characters_in_model_base_url_fails() {
+        for bad_url in ["https://api.example.com\x00", "https://api.example.com\x1b"] {
+            let mut spec = minimal_agent_spec("img:v1");
+            spec.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider: Provider::OpenAI,
+                name: "gpt-4o".to_string(),
+                secret_ref: None,
+                base_url: Some(bad_url.to_string()),
+            });
+            let errors = validate_agent(&spec);
+            assert_eq!(
+                errors,
+                vec!["spec.template.model.baseUrl: must not contain control characters"],
+                "unexpected errors for `{bad_url:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_scheme_or_unparseable_model_base_url_fails() {
+        for bad_url in [
+            "ftp://api.example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "api.example.com",
+            "not a url",
+            "https://",
+        ] {
+            let mut spec = minimal_agent_spec("img:v1");
+            spec.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider: Provider::Anthropic,
+                name: "claude-sonnet-4-6".to_string(),
+                secret_ref: None,
+                base_url: Some(bad_url.to_string()),
+            });
+            let errors = validate_agent(&spec);
+            assert_eq!(errors.len(), 1, "expected 1 error for `{bad_url:?}`");
+            assert!(
+                errors[0].starts_with("spec.template.model.baseUrl:"),
+                "unexpected error for `{bad_url:?}`: {:?}",
+                errors
+            );
+        }
+    }
+
+    #[test]
+    fn model_base_url_rejected_for_unsupported_providers() {
+        for (provider, expected) in [
+            (
+                Provider::Ollama,
+                "spec.template.model.baseUrl: not supported for provider `ollama`",
+            ),
+            (
+                Provider::Custom("vllm".into()),
+                "spec.template.model.baseUrl: not supported for provider `vllm`",
+            ),
+        ] {
+            let mut spec = minimal_agent_spec("img:v1");
+            spec.template.model = Some(ModelConfig {
+                profile_ref: None,
+                provider,
+                name: "llama3".to_string(),
+                secret_ref: None,
+                base_url: Some("http://localhost:11434".to_string()),
+            });
+            let errors = validate_agent(&spec);
+            assert_eq!(errors, vec![expected]);
         }
     }
 
