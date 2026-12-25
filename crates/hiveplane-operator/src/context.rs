@@ -85,7 +85,7 @@ pub fn parse_apiserver_egress_targets(
     }
 
     if let Some(host) = k8s_service_host.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(ip) = host.parse::<IpAddr>()
+        && let Ok(ip) = strip_optional_brackets(host).parse::<IpAddr>()
     {
         let cidr = match ip {
             IpAddr::V4(v4) => format!("{v4}/32"),
@@ -202,18 +202,44 @@ fn parse_ip_or_cidr(raw: &str, expect_ipv6: bool) -> anyhow::Result<String> {
                 Some(p) => parse_prefix_len(p, 128)?,
                 None => 128,
             };
-            Ok(format!("{v6}/{prefix}"))
+            let masked = mask_ipv6(v6, prefix);
+            Ok(format!("{masked}/{prefix}"))
         }
         (false, IpAddr::V4(v4)) => {
             let prefix = match prefix_opt {
                 Some(p) => parse_prefix_len(p, 32)?,
                 None => 32,
             };
-            Ok(format!("{v4}/{prefix}"))
+            let masked = mask_ipv4(v4, prefix);
+            Ok(format!("{masked}/{prefix}"))
         }
         (true, IpAddr::V4(_)) => anyhow::bail!("expected an IPv6 address or CIDR"),
         (false, IpAddr::V6(_)) => anyhow::bail!("expected an IPv4 address or CIDR"),
     }
+}
+
+fn strip_optional_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn mask_ipv4(ip: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - u32::from(prefix))
+    };
+    std::net::Ipv4Addr::from(u32::from(ip) & mask)
+}
+
+fn mask_ipv6(ip: std::net::Ipv6Addr, prefix: u8) -> std::net::Ipv6Addr {
+    let mask = if prefix == 0 {
+        0u128
+    } else {
+        !0u128 << (128 - u32::from(prefix))
+    };
+    std::net::Ipv6Addr::from(u128::from(ip) & mask)
 }
 
 fn parse_prefix_len(raw: &str, max: u8) -> anyhow::Result<u8> {
@@ -447,5 +473,36 @@ mod tests {
                 "error for {bad:?} should name {APISERVER_EGRESS_TARGETS_ENV}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_apiserver_egress_targets_canonicalizes_cidrs_and_bracketed_k8s_ipv6() {
+        let targets = parse_apiserver_egress_targets(
+            Some("10.0.0.5/24, 10.0.0.0/24:6443, 192.168.1.9/0, [fd00:1::abcd/64]:7443"),
+            Some("[fd00::1]"),
+            Some("443"),
+        )
+        .unwrap();
+        assert_eq!(
+            targets,
+            vec![
+                ApiServerEgressTarget {
+                    cidr: "0.0.0.0/0".to_string(),
+                    port: 6443,
+                },
+                ApiServerEgressTarget {
+                    cidr: "10.0.0.0/24".to_string(),
+                    port: 6443,
+                },
+                ApiServerEgressTarget {
+                    cidr: "fd00:1::/64".to_string(),
+                    port: 7443,
+                },
+                ApiServerEgressTarget {
+                    cidr: "fd00::1/128".to_string(),
+                    port: 443,
+                },
+            ]
+        );
     }
 }

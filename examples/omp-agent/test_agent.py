@@ -313,6 +313,99 @@ sys.exit(42)
         self.assertEqual(runner.poll_once(), "duplicate")
         self.assertEqual(len(k8s.patches), 1)
 
+    def test_poll_once_skips_task_already_annotated_with_result_after_restart(self) -> None:
+        fake_omp = _write_executable_script(
+            self.root,
+            "fake-omp-should-not-run",
+            f"""#!{sys.executable}
+import sys
+sys.exit(99)
+""",
+        )
+        for existing_result in ("succeeded", "failed"):
+            k8s = FakeK8sClient(
+                annotations={
+                    agent.ANN_ASSIGNED_TASK: "task-done",
+                    agent.ANN_TASK_ATTEMPT: "1",
+                    agent.ANN_TASK_INPUT_CM: "agenttask-task-done-input",
+                    agent.ANN_TASK_RESULT: existing_result,
+                },
+                configmaps={"agenttask-task-done-input": {"prompt": "already done"}},
+            )
+            runner = agent.AgentRunner(
+                k8s,
+                model_name="anthropic/claude-sonnet-4-5",
+                omp_bin=fake_omp,
+                base_tmp_dir=self.tmp_root,
+            )
+            self.assertEqual(runner.poll_once(), "duplicate")
+            self.assertEqual(k8s.patches, [])
+            self.assertEqual(k8s.configmap_reads, [])
+
+    def test_k8s_client_from_env_brackets_raw_ipv6_host(self) -> None:
+        old_host = os.environ.get("KUBERNETES_SERVICE_HOST")
+        old_port = os.environ.get("KUBERNETES_SERVICE_PORT")
+        try:
+            os.environ["KUBERNETES_SERVICE_HOST"] = "fd00:10:96::1"
+            os.environ["KUBERNETES_SERVICE_PORT"] = "443"
+            client = agent.K8sClient.from_env()
+            self.assertEqual(client.base_url, "https://[fd00:10:96::1]:443")
+
+            os.environ["KUBERNETES_SERVICE_HOST"] = "[fd00:10:96::1]"
+            client_bracketed = agent.K8sClient.from_env()
+            self.assertEqual(client_bracketed.base_url, "https://[fd00:10:96::1]:443")
+        finally:
+            if old_host is None:
+                os.environ.pop("KUBERNETES_SERVICE_HOST", None)
+            else:
+                os.environ["KUBERNETES_SERVICE_HOST"] = old_host
+            if old_port is None:
+                os.environ.pop("KUBERNETES_SERVICE_PORT", None)
+            else:
+                os.environ["KUBERNETES_SERVICE_PORT"] = old_port
+
+    def test_run_omp_task_handles_non_utf8_output_without_crashing(self) -> None:
+        fake_omp = _write_executable_script(
+            self.root,
+            "fake-omp-non-utf8",
+            f"""#!{sys.executable}
+import sys
+sys.stdout.buffer.write(b"ok-\\xff-done\\n")
+sys.stdout.buffer.flush()
+""",
+        )
+        output = agent.run_omp_task(
+            prompt="hello",
+            model_name="anthropic/claude-sonnet-4-5",
+            omp_bin=fake_omp,
+            base_tmp_dir=self.tmp_root,
+        )
+        self.assertEqual(output, "ok-\ufffd-done")
+        self.assertEqual(os.listdir(self.tmp_root), [])
+
+    def test_run_omp_task_timeout_kills_process_group_with_grandchild(self) -> None:
+        fake_omp = _write_executable_script(
+            self.root,
+            "fake-omp-grandchild",
+            f"""#!{sys.executable}
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+time.sleep(60)
+""",
+        )
+        start = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            agent.run_omp_task(
+                prompt="hang",
+                model_name="anthropic/claude-sonnet-4-5",
+                omp_bin=fake_omp,
+                timeout_secs=0.5,
+                base_tmp_dir=self.tmp_root,
+            )
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 15.0)
+        self.assertEqual(os.listdir(self.tmp_root), [])
+
     def test_poll_once_truncates_oversized_output(self) -> None:
         fake_omp = _write_executable_script(
             self.root,

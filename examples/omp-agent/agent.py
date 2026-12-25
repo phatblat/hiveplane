@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Iterable
@@ -181,24 +182,58 @@ def build_omp_env(
     }
 
 
-def _terminate_process(proc: subprocess.Popen[str], grace_secs: float = 5.0) -> None:
+def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> None:
     if proc.poll() is not None:
         return
     try:
-        proc.terminate()
-    except OSError:
+        os.killpg(proc.pid, sig)
         return
+    except (AttributeError, ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _close_pipes(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _terminate_process(proc: subprocess.Popen[str], grace_secs: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    _signal_process_group(proc, signal.SIGTERM)
     try:
         proc.wait(timeout=grace_secs)
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _signal_process_group(proc, signal.SIGKILL)
         try:
             proc.wait(timeout=grace_secs)
         except subprocess.TimeoutExpired:
             pass
+
+
+def _drain_after_terminate(proc: subprocess.Popen[str], timeout_secs: float = 2.0) -> tuple[str, str]:
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_secs)
+        return stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        _signal_process_group(proc, signal.SIGKILL)
+        _close_pipes(proc)
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return "", ""
 
 
 def _format_omp_failure(returncode: int, stderr: str, stdout: str) -> str:
@@ -224,6 +259,7 @@ def run_omp_task(
     base_path: str | None = None,
     on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
     on_process_exit: Callable[[], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> str:
     """Execute one task attempt via `omp -p` inside an isolated temp directory."""
     cleaned_model = model_name.strip()
@@ -257,17 +293,43 @@ def run_omp_task(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
         )
         if on_process_start is not None:
             on_process_start(proc)
 
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_secs)
-        except subprocess.TimeoutExpired as exc:
-            _terminate_process(proc)
-            stdout, stderr = proc.communicate()
-            detail = _format_omp_failure(proc.returncode or -1, stderr or "", stdout or "")
-            raise RuntimeError(f"omp timed out after {timeout_secs}s ({detail})") from exc
+        deadline = (time.monotonic() + timeout_secs) if timeout_secs is not None else None
+        stdout = ""
+        stderr = ""
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                _terminate_process(proc)
+                _drain_after_terminate(proc)
+                raise RuntimeError("omp interrupted by shutdown signal")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_process(proc)
+                    stdout, stderr = _drain_after_terminate(proc)
+                    detail = _format_omp_failure(proc.returncode or -1, stderr, stdout)
+                    raise RuntimeError(f"omp timed out after {timeout_secs}s ({detail})")
+                wait_slice = min(0.5, remaining) if stop_event is not None else remaining
+            else:
+                wait_slice = 0.5 if stop_event is not None else None
+
+            try:
+                stdout, stderr = proc.communicate(timeout=wait_slice)
+                break
+            except subprocess.TimeoutExpired as exc:
+                if deadline is not None and time.monotonic() >= deadline:
+                    _terminate_process(proc)
+                    stdout, stderr = _drain_after_terminate(proc)
+                    detail = _format_omp_failure(proc.returncode or -1, stderr, stdout)
+                    raise RuntimeError(
+                        f"omp timed out after {timeout_secs}s ({detail})"
+                    ) from exc
 
         if proc.returncode != 0:
             raise RuntimeError(_format_omp_failure(proc.returncode, stderr or "", stdout or ""))
@@ -305,8 +367,10 @@ class K8sClient:
 
     @classmethod
     def from_env(cls) -> "K8sClient":
-        k8s_host = os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc")
-        k8s_port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        k8s_host = os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc").strip()
+        if ":" in k8s_host and not (k8s_host.startswith("[") and k8s_host.endswith("]")):
+            k8s_host = f"[{k8s_host}]"
+        k8s_port = os.environ.get("KUBERNETES_SERVICE_PORT", "443").strip()
         namespace = os.environ.get("HIVEPLANE_NAMESPACE", "default")
         pod_name = os.environ.get("HIVEPLANE_POD_NAME") or os.environ.get("HOSTNAME", "unknown")
         return cls(
@@ -437,22 +501,16 @@ class AgentRunner:
         )
 
     def request_shutdown(self) -> None:
-        """Signal the runner loop to stop and terminate any active `omp` subprocess."""
+        """Signal the runner loop to stop and terminate any active `omp` subprocess group."""
         self._stop_event.set()
         proc = self._active_proc
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            _signal_process_group(proc, signal.SIGTERM)
 
     def _on_process_start(self, proc: subprocess.Popen[str]) -> None:
         self._active_proc = proc
         if self._stop_event.is_set() and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            _signal_process_group(proc, signal.SIGTERM)
 
     def _on_process_exit(self) -> None:
         self._active_proc = None
@@ -466,6 +524,11 @@ class AgentRunner:
             return "idle"
 
         annotated_attempt = annotations.get(ANN_TASK_ATTEMPT)
+        if annotations.get(ANN_TASK_RESULT) in {"succeeded", "failed"}:
+            if annotated_attempt:
+                self.last_assignment_key = f"{task_name}:{annotated_attempt}"
+            return "duplicate"
+
         if annotated_attempt and f"{task_name}:{annotated_attempt}" == self.last_assignment_key:
             return "duplicate"
 
@@ -498,6 +561,7 @@ class AgentRunner:
                 base_path=self.base_path,
                 on_process_start=self._on_process_start,
                 on_process_exit=self._on_process_exit,
+                stop_event=self._stop_event,
             )
         except Exception as exc:  # pylint: disable=broad-except
             if self._stop_event.is_set():
@@ -546,8 +610,7 @@ class AgentRunner:
 def main() -> None:
     runner = AgentRunner.from_env()
 
-    def handle_signal(sig: int, _frame: Any) -> None:
-        log(f"received signal {sig}, shutting down")
+    def handle_signal(_sig: int, _frame: Any) -> None:
         runner.request_shutdown()
 
     signal.signal(signal.SIGTERM, handle_signal)

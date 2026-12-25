@@ -173,5 +173,11 @@ APISERVER_CRB_COUNT=$(echo "$APISERVER_RENDERED" | grep -cE '^kind: ClusterRoleB
 if echo "$DEFAULT_DEP" | grep -q HIVEPLANE_APISERVER_EGRESS_TARGETS; then
   fail "HIVEPLANE_APISERVER_EGRESS_TARGETS must be absent when sandbox.apiServerEndpoints is empty"
 fi
+if helm template hp . --set 'sandbox.apiServerEndpoints[0]=' >/dev/null 2>&1; then
+  fail "blank sandbox.apiServerEndpoints entry must fail chart rendering"
+fi
+if helm template hp . --set 'sandbox.apiServerEndpoints[0]=192.168.1.10:6443\,10.0.0.1:443' >/dev/null 2>&1; then
+  fail "comma-containing sandbox.apiServerEndpoints entry must fail chart rendering"
+fi
 
 echo "all chart assertions passed"
