@@ -29,6 +29,7 @@ fn proxy_settings() -> ProxySettings {
         ctrl_namespace: "hiveplane".to_string(),
         default_fail_mode: FailMode::Open,
         pricing_json: None,
+        apiserver_egress_targets: Vec::new(),
     }
 }
 
@@ -806,4 +807,19 @@ fn build_deployment_rejects_invalid_or_unsupported_model_base_url() {
         .expect_err("ollama baseUrl should fail deployment validation");
     assert!(matches!(err, Error::Validation(_)));
     assert!(format!("{err}").contains("not supported for provider `ollama`"));
+}
+
+#[test]
+fn build_deployment_injects_omp_proxy_url_into_agent() {
+    let agent = make_agent("omp-agent");
+    let dep = build_deployment(&agent, "default", 1, &proxy_settings(), None)
+        .expect("deployment should build");
+    let env = pod_spec(&dep).containers[0]
+        .env
+        .as_ref()
+        .expect("agent env must be present");
+
+    assert!(env.iter().any(|var| {
+        var.name == "OMP_PROXY_URL" && var.value.as_deref() == Some("http://localhost:9099/omp")
+    }));
 }

@@ -157,4 +157,21 @@ if echo "$CTRL_ROLE" | grep -q 'agents'; then
   fail "ctrl checkpoint Role must not grant access to agents CRs"
 fi
 
+echo "--- sandbox.apiServerEndpoints renders HIVEPLANE_APISERVER_EGRESS_TARGETS without adding cluster RBAC"
+APISERVER_RENDERED=$(helm template hp . \
+  --set ctrl.workloadIdentity.enabled=false \
+  --set webhook.caBundle.selfManaged=false \
+  --set sandbox.apiServerEndpoints='{192.168.1.10:6443,10.96.0.1/32:443}')
+echo "$APISERVER_RENDERED" \
+  | grep -A1 "name: HIVEPLANE_APISERVER_EGRESS_TARGETS" \
+  | grep -q 'value: "192.168.1.10:6443,10.96.0.1/32:443"' \
+  || fail "expected HIVEPLANE_APISERVER_EGRESS_TARGETS to equal \"192.168.1.10:6443,10.96.0.1/32:443\""
+APISERVER_CR_COUNT=$(echo "$APISERVER_RENDERED" | grep -cE '^kind: ClusterRole$' || true)
+APISERVER_CRB_COUNT=$(echo "$APISERVER_RENDERED" | grep -cE '^kind: ClusterRoleBinding$' || true)
+[ "$APISERVER_CR_COUNT" -eq 0 ] || fail "expected 0 ClusterRoles with sandbox.apiServerEndpoints set, got $APISERVER_CR_COUNT"
+[ "$APISERVER_CRB_COUNT" -eq 0 ] || fail "expected 0 ClusterRoleBindings with sandbox.apiServerEndpoints set, got $APISERVER_CRB_COUNT"
+if echo "$DEFAULT_DEP" | grep -q HIVEPLANE_APISERVER_EGRESS_TARGETS; then
+  fail "HIVEPLANE_APISERVER_EGRESS_TARGETS must be absent when sandbox.apiServerEndpoints is empty"
+fi
+
 echo "all chart assertions passed"

@@ -21,7 +21,7 @@
 //! - Each reconcile performs the DNS lookup even when IPs have not moved,
 //!   so hostname-heavy agents pay that cost every cycle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use hiveplane_core::types::agent::{Agent, AgentSecurityContext, SandboxLevel};
@@ -38,6 +38,16 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtrlEgressTarget {
     pub namespace: String,
+    pub port: u16,
+}
+
+/// Default TCP port for Kubernetes apiserver egress targets when omitted.
+pub const DEFAULT_APISERVER_EGRESS_PORT: u16 = 6443;
+
+/// Target CIDR and TCP port for sandbox egress to the Kubernetes apiserver.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ApiServerEgressTarget {
+    pub cidr: String,
     pub port: u16,
 }
 
@@ -59,6 +69,7 @@ pub async fn build_network_policy(
     agent: &Agent,
     namespace: &str,
     ctrl_target: &CtrlEgressTarget,
+    apiserver_targets: &[ApiServerEgressTarget],
 ) -> NetworkPolicy {
     let agent_name = agent.name_any();
     let policy_name = format!("agent-{}-netpol", agent_name);
@@ -69,7 +80,7 @@ pub async fn build_network_policy(
         .security_context
         .clone()
         .unwrap_or_default();
-    let egress_rules = build_egress_rules(&security, ctrl_target).await;
+    let egress_rules = build_egress_rules(&security, ctrl_target, apiserver_targets).await;
 
     let owner_ref = OwnerReference {
         api_version: Agent::api_version(&()).to_string(),
@@ -115,6 +126,7 @@ pub async fn build_network_policy(
 async fn build_egress_rules(
     security: &AgentSecurityContext,
     ctrl_target: &CtrlEgressTarget,
+    apiserver_targets: &[ApiServerEgressTarget],
 ) -> Vec<NetworkPolicyEgressRule> {
     let mut rules = Vec::new();
 
@@ -124,7 +136,11 @@ async fn build_egress_rules(
     // Rule 2: Always allow the proxy sidecar to reach hiveplane-ctrl gRPC.
     rules.push(ctrl_egress_rule(ctrl_target));
 
-    // Rule 3: Resolve allowed endpoints to IP-based egress rules.
+    // Rule 3: Allow configured Kubernetes apiserver targets (cluster Service IP and/or
+    // post-DNAT control-plane endpoints).
+    rules.extend(apiserver_egress_rules(apiserver_targets));
+
+    // Rule 4: Resolve allowed endpoints to IP-based egress rules.
     // There is no implicit cluster-wide egress allow-list anymore; Basic mode
     // must also declare concrete destinations via `allowed_endpoints`.
     if !security.allowed_endpoints.is_empty() {
@@ -133,6 +149,37 @@ async fn build_egress_rules(
     }
 
     rules
+}
+
+/// Allow egress from the agent pod to configured Kubernetes apiserver endpoints.
+pub fn apiserver_egress_rules(targets: &[ApiServerEgressTarget]) -> Vec<NetworkPolicyEgressRule> {
+    let mut by_port: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
+    for target in targets {
+        by_port
+            .entry(target.port)
+            .or_default()
+            .insert(target.cidr.clone());
+    }
+
+    by_port
+        .into_iter()
+        .map(|(port, cidrs)| NetworkPolicyEgressRule {
+            ports: Some(vec![NetworkPolicyPort {
+                protocol: Some("TCP".to_string()),
+                port: Some(IntOrString::Int(i32::from(port))),
+                ..Default::default()
+            }]),
+            to: Some(
+                cidrs
+                    .into_iter()
+                    .map(|cidr| NetworkPolicyPeer {
+                        ip_block: Some(IPBlock { cidr, except: None }),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+        })
+        .collect()
 }
 
 /// Allow egress from the agent pod (proxy sidecar) to `hiveplane-ctrl` gRPC.
@@ -443,7 +490,7 @@ mod tests {
             ..Default::default()
         };
         let target = default_ctrl_target();
-        let rules = build_egress_rules(&security, &target).await;
+        let rules = build_egress_rules(&security, &target, &[]).await;
         // DNS + narrow ctrl gRPC only; no broad cluster CIDR IPBlock rule.
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0], dns_egress_rule());
@@ -462,7 +509,7 @@ mod tests {
             ..Default::default()
         };
         let target = default_ctrl_target();
-        let rules = build_egress_rules(&security, &target).await;
+        let rules = build_egress_rules(&security, &target, &[]).await;
         // DNS + narrow ctrl gRPC only (no allowed endpoints specified).
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0], dns_egress_rule());
@@ -485,7 +532,7 @@ mod tests {
             namespace: "custom-hp".to_string(),
             port: 19090,
         };
-        let policy = build_network_policy(&agent, "tenant-a", &target).await;
+        let policy = build_network_policy(&agent, "tenant-a", &target, &[]).await;
         let egress = policy
             .spec
             .expect("NetworkPolicy should have spec")
@@ -504,5 +551,137 @@ mod tests {
             endpoint_peers[0].ip_block.as_ref().map(|b| b.cidr.as_str()),
             Some("1.2.3.4/32")
         );
+    }
+
+    #[test]
+    fn test_apiserver_egress_rules_empty() {
+        assert!(apiserver_egress_rules(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_apiserver_egress_rules_single_ipv4() {
+        let rules = apiserver_egress_rules(&[ApiServerEgressTarget {
+            cidr: "10.96.0.1/32".to_string(),
+            port: 443,
+        }]);
+        assert_eq!(rules.len(), 1);
+
+        let ports = rules[0].ports.as_ref().expect("rule should have ports");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].protocol.as_deref(), Some("TCP"));
+        assert_eq!(ports[0].port, Some(IntOrString::Int(443)));
+
+        let peers = rules[0].to.as_ref().expect("rule should have peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].ip_block,
+            Some(IPBlock {
+                cidr: "10.96.0.1/32".to_string(),
+                except: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_apiserver_egress_rules_groups_sorts_and_deduplicates_across_ports() {
+        let rules = apiserver_egress_rules(&[
+            ApiServerEgressTarget {
+                cidr: "192.168.1.11/32".to_string(),
+                port: 6443,
+            },
+            ApiServerEgressTarget {
+                cidr: "10.96.0.1/32".to_string(),
+                port: 443,
+            },
+            ApiServerEgressTarget {
+                cidr: "192.168.1.10/32".to_string(),
+                port: 6443,
+            },
+            ApiServerEgressTarget {
+                cidr: "192.168.1.10/32".to_string(),
+                port: 6443,
+            },
+        ]);
+        assert_eq!(rules.len(), 2);
+
+        let port_443 = rules[0].ports.as_ref().unwrap();
+        assert_eq!(port_443.len(), 1);
+        assert_eq!(port_443[0].protocol.as_deref(), Some("TCP"));
+        assert_eq!(port_443[0].port, Some(IntOrString::Int(443)));
+        let cidrs_443: Vec<&str> = rules[0]
+            .to
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.ip_block.as_ref().unwrap().cidr.as_str())
+            .collect();
+        assert_eq!(cidrs_443, vec!["10.96.0.1/32"]);
+
+        let port_6443 = rules[1].ports.as_ref().unwrap();
+        assert_eq!(port_6443.len(), 1);
+        assert_eq!(port_6443[0].protocol.as_deref(), Some("TCP"));
+        assert_eq!(port_6443[0].port, Some(IntOrString::Int(6443)));
+        let cidrs_6443: Vec<&str> = rules[1]
+            .to
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.ip_block.as_ref().unwrap().cidr.as_str())
+            .collect();
+        assert_eq!(cidrs_6443, vec!["192.168.1.10/32", "192.168.1.11/32"]);
+    }
+
+    #[test]
+    fn test_apiserver_egress_rules_ipv6() {
+        let rules = apiserver_egress_rules(&[ApiServerEgressTarget {
+            cidr: "fd00::1/128".to_string(),
+            port: 6443,
+        }]);
+        assert_eq!(rules.len(), 1);
+        let ports = rules[0].ports.as_ref().unwrap();
+        assert_eq!(ports[0].protocol.as_deref(), Some("TCP"));
+        assert_eq!(ports[0].port, Some(IntOrString::Int(6443)));
+        let peers = rules[0].to.as_ref().unwrap();
+        assert_eq!(
+            peers[0].ip_block,
+            Some(IPBlock {
+                cidr: "fd00::1/128".to_string(),
+                except: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_basic_and_strict_sandbox_levels_include_apiserver_egress_rules() {
+        let ctrl_target = default_ctrl_target();
+        let apiserver_targets = vec![
+            ApiServerEgressTarget {
+                cidr: "10.96.0.1/32".to_string(),
+                port: 443,
+            },
+            ApiServerEgressTarget {
+                cidr: "192.168.1.10/32".to_string(),
+                port: 6443,
+            },
+        ];
+
+        for level in [SandboxLevel::Basic, SandboxLevel::Strict] {
+            let agent = make_agent_fixture(Some(AgentSecurityContext {
+                sandbox_level: level,
+                ..Default::default()
+            }));
+            let policy =
+                build_network_policy(&agent, "tenant-a", &ctrl_target, &apiserver_targets).await;
+            let egress = policy
+                .spec
+                .expect("NetworkPolicy should have spec")
+                .egress
+                .expect("NetworkPolicy should have egress rules");
+
+            assert_eq!(egress.len(), 4);
+            assert_eq!(egress[0], dns_egress_rule());
+            assert_eq!(egress[1], ctrl_egress_rule(&ctrl_target));
+            assert_eq!(&egress[2..], apiserver_egress_rules(&apiserver_targets));
+        }
     }
 }

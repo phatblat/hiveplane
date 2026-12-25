@@ -1,0 +1,63 @@
+---
+# Reference Hiveplane Agent + AgentTask running the long-running `omp` runner
+# against a shared `omp auth-gateway`.
+#
+# Prerequisites:
+#   1. Build and push examples/omp-agent/Dockerfile as your agent image.
+#   2. Create the tenant client-token Secret referenced by spec.template.model.secretRef:
+#        kubectl create secret generic omp-gateway-token \
+#          --from-literal=api-key="<scoped-gateway-client-token>"
+#   3. Configure Helm values `sandbox.apiServerEndpoints` as IP/CIDR[:port]
+#      entries (default port 6443, e.g. `["192.168.65.254/32:6443"]`) on
+#      post-DNAT CNIs so pods with `sandboxLevel: basic` or `strict` can reach
+#      the Kubernetes API to poll/patch Pod annotations and read task input
+#      ConfigMaps.
+apiVersion: hiveplane.dev/v1alpha1
+kind: Agent
+metadata:
+  name: omp-agent
+  namespace: default
+spec:
+  template:
+    image: myorg/hiveplane-omp-agent:v19.8.14
+    runtime: python
+    model:
+      provider: omp
+      name: anthropic/claude-sonnet-4-5
+      baseUrl: http://omp-auth-gateway.omp-system.svc.cluster.local:8787
+      secretRef: omp-gateway-token
+    resources:
+      limits:
+        cpu: "1"
+        memory: "1Gi"
+      requests:
+        cpu: "250m"
+        memory: "256Mi"
+    securityContext:
+      sandboxLevel: basic
+      allowedEndpoints:
+        - "omp-auth-gateway.omp-system.svc.cluster.local"
+  scaling:
+    minReplicas: 1
+    maxReplicas: 3
+    metrics:
+      - type: QueueDepth
+        target: "2"
+  budget:
+    maxTokensPerHour: 250000
+    action: throttle
+    throttleRequestsPerMinute: 10
+    allowedModels:
+      - "anthropic/claude-sonnet-4-5"
+---
+apiVersion: hiveplane.dev/v1alpha1
+kind: AgentTask
+metadata:
+  name: omp-hello-001
+  namespace: default
+spec:
+  agentRef: omp-agent
+  input:
+    prompt: "Summarize the benefits of isolating model credentials in a shared auth gateway in three bullet points."
+  timeout: "5m"
+  retries: 1
