@@ -395,7 +395,11 @@ fn is_task_timed_out(
     Some(now.saturating_sub(start) > timeout.as_secs())
 }
 
-fn evaluate_running_pod(pod: &Pod, task_name: &str, timeout_exceeded: bool) -> RunningPodDecision {
+fn evaluate_running_pod(
+    pod: &Pod,
+    task_name: &str,
+    timeout_exceeded: Option<bool>,
+) -> RunningPodDecision {
     if pod_is_assigned_to(pod, task_name) {
         let annotations = pod.metadata.annotations.as_ref();
         match annotations
@@ -414,7 +418,7 @@ fn evaluate_running_pod(pod: &Pod, task_name: &str, timeout_exceeded: bool) -> R
         }
     }
 
-    if timeout_exceeded {
+    if timeout_exceeded == Some(true) {
         return RunningPodDecision::TimedOut;
     }
 
@@ -447,15 +451,13 @@ async fn reconcile_running(
     let history_config =
         load_agent_history_config(&ctx.client, namespace, &task.spec.agent_ref, name).await;
 
-    let Some(timeout_exceeded) = is_task_timed_out(task, name, &status, unix_now()) else {
-        return Ok(Action::requeue(Duration::from_secs(5)));
-    };
+    let timeout_exceeded = is_task_timed_out(task, name, &status, unix_now());
 
     // Check if the assigned pod still exists and has a result
     let pod_name = match &status.assigned_pod {
         Some(p) => p.clone(),
         None => {
-            if timeout_exceeded {
+            if timeout_exceeded == Some(true) {
                 warn!(task = %name, "task timed out");
                 return handle_failure(
                     task,
@@ -528,7 +530,9 @@ async fn reconcile_running(
             }
             RunningPodDecision::TimedOut => {
                 warn!(task = %name, pod = %pod_name, "task timed out; deleting its pod");
-                delete_task_pod(&pods, &pod, name).await?;
+                if delete_task_pod(&pods, &pod, name).await? == DeletePodOutcome::Conflict {
+                    return Ok(Action::requeue(Duration::from_secs(1)));
+                }
                 return handle_failure(
                     task,
                     name,
@@ -542,7 +546,9 @@ async fn reconcile_running(
             }
             RunningPodDecision::PodTerminated(pod_phase) => {
                 warn!(task = %name, pod_phase = %pod_phase, "assigned pod is no longer running");
-                delete_task_pod(&pods, &pod, name).await?;
+                if delete_task_pod(&pods, &pod, name).await? == DeletePodOutcome::Conflict {
+                    return Ok(Action::requeue(Duration::from_secs(1)));
+                }
                 return handle_failure(
                     task,
                     name,
@@ -559,7 +565,7 @@ async fn reconcile_running(
             }
         },
         Err(kube::Error::Api(resp)) if resp.code == 404 => {
-            let reason = if timeout_exceeded {
+            let reason = if timeout_exceeded == Some(true) {
                 warn!(task = %name, pod = %pod_name, "task timed out and assigned pod was already deleted");
                 "Timed out"
             } else {
@@ -1093,30 +1099,45 @@ fn delete_params_for_pod(pod: &Pod) -> DeleteParams {
     }
 }
 
-fn is_nonfatal_delete_status(code: u16) -> bool {
-    matches!(code, 404 | 409 | 412)
+#[derive(Debug, PartialEq, Eq)]
+enum DeletePodOutcome {
+    /// Pod was deleted, was already gone (404), or is no longer assigned to this task.
+    DeletedOrGone,
+    /// Pod changed concurrently (409/412); caller should requeue and re-inspect the pod.
+    Conflict,
 }
 
-/// Delete a task's pod so its Deployment replaces it. A pod already gone, concurrently modified,
-/// or since given to another task is left alone.
-async fn delete_task_pod(pods: &Api<Pod>, pod: &Pod, task_name: &str) -> Result<()> {
+fn classify_delete_error_status(code: u16) -> Option<DeletePodOutcome> {
+    match code {
+        404 => Some(DeletePodOutcome::DeletedOrGone),
+        409 | 412 => Some(DeletePodOutcome::Conflict),
+        _ => None,
+    }
+}
+
+/// Delete a task's pod so its Deployment replaces it. A pod already gone or since given
+/// to another task returns `DeletedOrGone`; a concurrent modification (`409`/`412`)
+/// returns `Conflict` so the caller requeues and re-inspects the pod before failing the task.
+async fn delete_task_pod(pods: &Api<Pod>, pod: &Pod, task_name: &str) -> Result<DeletePodOutcome> {
     if !pod_is_assigned_to(pod, task_name) {
-        return Ok(());
+        return Ok(DeletePodOutcome::DeletedOrGone);
     }
     let pod_name = pod.name_any();
     match pods.delete(&pod_name, &delete_params_for_pod(pod)).await {
-        Ok(_) => Ok(()),
-        Err(kube::Error::Api(resp)) if is_nonfatal_delete_status(resp.code) => {
-            if resp.code != 404 {
+        Ok(_) => Ok(DeletePodOutcome::DeletedOrGone),
+        Err(kube::Error::Api(resp)) => match classify_delete_error_status(resp.code) {
+            Some(DeletePodOutcome::DeletedOrGone) => Ok(DeletePodOutcome::DeletedOrGone),
+            Some(DeletePodOutcome::Conflict) => {
                 debug!(
                     task = %task_name,
                     pod = %pod_name,
                     status_code = resp.code,
-                    "pod changed concurrently; skipping delete"
+                    "pod changed concurrently; requeuing to re-inspect before failing task"
                 );
+                Ok(DeletePodOutcome::Conflict)
             }
-            Ok(())
-        }
+            None => Err(kube::Error::Api(resp).into()),
+        },
         Err(e) => Err(e.into()),
     }
 }

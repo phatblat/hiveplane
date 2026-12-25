@@ -39,3 +39,11 @@ Passing the fetched pod's `uid` and `resourceVersion` as delete preconditions tu
 
 - **Validate zero durations only in `validate_agent_task` while keeping `parse_duration("0s") == Some(0)`. Rejected.** Leaves `reconcile_awaiting_approval` and any webhook-bypassed task accepting `0s` as an immediate timeout.
 - **Check timeout before `pods.get` to save one API call on timed-out tasks. Rejected.** Directly causes the result-discarding race whenever a task finishes inside the 5-second poll window, and `delete_task_pod` already performs `pods.get` anyway.
+
+## References
+
+- [2026-12-24-delete-a-timed-out-agent-pod](./2026-12-24-delete-a-timed-out-agent-pod.md) — parent decision introducing timed-out pod deletion.
+
+## Errata
+
+- 2026-12-24: On `409`/`412` precondition conflicts, `delete_task_pod` returns `DeletePodOutcome::Conflict` and `reconcile_running` requeues (1s) instead of calling `handle_failure`, so benign kubelet status updates or concurrent `task-result` patches cannot leave a pod wedged with `hiveplane.dev/assigned-task` still set. The decision is unchanged.

@@ -261,23 +261,36 @@ fn delete_params_for_pod_sets_uid_and_resource_version_preconditions() {
 }
 
 #[test]
-fn nonfatal_delete_status_accepts_404_409_412_and_rejects_others() {
-    assert!(is_nonfatal_delete_status(404));
-    assert!(is_nonfatal_delete_status(409));
-    assert!(is_nonfatal_delete_status(412));
-    assert!(!is_nonfatal_delete_status(403));
-    assert!(!is_nonfatal_delete_status(500));
+fn delete_error_status_classifies_404_as_gone_and_409_412_as_conflict() {
+    assert_eq!(
+        classify_delete_error_status(404),
+        Some(DeletePodOutcome::DeletedOrGone)
+    );
+    assert_eq!(
+        classify_delete_error_status(409),
+        Some(DeletePodOutcome::Conflict)
+    );
+    assert_eq!(
+        classify_delete_error_status(412),
+        Some(DeletePodOutcome::Conflict)
+    );
+    assert_eq!(classify_delete_error_status(403), None);
+    assert_eq!(classify_delete_error_status(500), None);
 }
 
 #[test]
-fn evaluate_running_pod_prefers_result_over_timeout() {
+fn evaluate_running_pod_prefers_result_over_timeout_and_invalid_timestamp() {
     let mut succeeded_pod = pod(true, true, false);
     succeeded_pod.metadata.annotations.as_mut().unwrap().insert(
         "hiveplane.dev/task-result".to_string(),
         "succeeded".to_string(),
     );
     assert_eq!(
-        evaluate_running_pod(&succeeded_pod, "task-a", true),
+        evaluate_running_pod(&succeeded_pod, "task-a", Some(true)),
+        RunningPodDecision::Succeeded
+    );
+    assert_eq!(
+        evaluate_running_pod(&succeeded_pod, "task-a", None),
         RunningPodDecision::Succeeded
     );
 
@@ -289,7 +302,11 @@ fn evaluate_running_pod_prefers_result_over_timeout() {
     );
     annotations.insert("hiveplane.dev/task-error".to_string(), "boom".to_string());
     assert_eq!(
-        evaluate_running_pod(&failed_pod, "task-a", true),
+        evaluate_running_pod(&failed_pod, "task-a", Some(true)),
+        RunningPodDecision::Failed("boom".to_string())
+    );
+    assert_eq!(
+        evaluate_running_pod(&failed_pod, "task-a", None),
         RunningPodDecision::Failed("boom".to_string())
     );
 }
@@ -298,25 +315,29 @@ fn evaluate_running_pod_prefers_result_over_timeout() {
 fn evaluate_running_pod_handles_timeout_termination_and_reassignment() {
     let running_pod = pod(true, true, false);
     assert_eq!(
-        evaluate_running_pod(&running_pod, "task-a", true),
+        evaluate_running_pod(&running_pod, "task-a", Some(true)),
         RunningPodDecision::TimedOut
     );
     assert_eq!(
-        evaluate_running_pod(&running_pod, "task-a", false),
+        evaluate_running_pod(&running_pod, "task-a", Some(false)),
+        RunningPodDecision::StillRunning
+    );
+    assert_eq!(
+        evaluate_running_pod(&running_pod, "task-a", None),
         RunningPodDecision::StillRunning
     );
 
     let mut terminated_pod = pod(false, true, false);
     terminated_pod.status.as_mut().unwrap().phase = Some("Failed".to_string());
     assert_eq!(
-        evaluate_running_pod(&terminated_pod, "task-a", false),
+        evaluate_running_pod(&terminated_pod, "task-a", Some(false)),
         RunningPodDecision::PodTerminated("Failed".to_string())
     );
 
     let mut unknown_pod = pod(false, true, false);
     unknown_pod.status.as_mut().unwrap().phase = Some("Unknown".to_string());
     assert_eq!(
-        evaluate_running_pod(&unknown_pod, "task-a", false),
+        evaluate_running_pod(&unknown_pod, "task-a", Some(false)),
         RunningPodDecision::PodTerminated("Unknown".to_string())
     );
 
@@ -331,7 +352,7 @@ fn evaluate_running_pod_handles_timeout_termination_and_reassignment() {
         "succeeded".to_string(),
     );
     assert_eq!(
-        evaluate_running_pod(&reassigned_pod, "task-a", true),
+        evaluate_running_pod(&reassigned_pod, "task-a", Some(true)),
         RunningPodDecision::TimedOut
     );
 }
