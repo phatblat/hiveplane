@@ -39,3 +39,11 @@ Validating `spec.template.model.baseUrl` at admission for supported providers, s
 
 - **Silently trim whitespace at admission instead of rejecting it. Rejected.** Admission is a validating webhook (not mutating), so silently accepting whitespace would disagree with the stored manifest; rejecting whitespace matches `allowedModels`.
 - **Accept `baseUrl` on `ollama` and `custom` and document it as ignored. Rejected.** Silently ignoring user-supplied routing configuration violates fail-loud configuration discipline.
+
+## References
+
+- [2026-12-24-accept-any-model-name-in-allowedmodels](./2026-12-24-accept-any-model-name-in-allowedmodels.md) — sibling admission validation decision.
+
+## Errata
+
+- 2026-12-24: `build_deployment` invokes `validate_agent` before calling `build_proxy_env`, so pre-existing padded Agents fail reconciliation until fixed; `build_proxy_env` trimming acts as helper-level defense-in-depth. Validation also rejects URLs carrying query strings or fragments, which would otherwise corrupt proxy `upstream_url` concatenation. The decision is unchanged.

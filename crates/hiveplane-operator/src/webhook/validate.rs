@@ -70,7 +70,7 @@ fn validate_model_base_url(model: &ModelConfig, errors: &mut Vec<String>) {
         return;
     };
 
-    if matches!(model.provider, Provider::Ollama | Provider::Custom(_)) {
+    if crate::controllers::agent::provider_env_prefix(&model.provider).is_none() {
         errors.push(format!(
             "spec.template.model.baseUrl: not supported for provider `{}`",
             model.provider
@@ -114,6 +114,12 @@ fn validate_model_base_url(model: &ModelConfig, errors: &mut Vec<String>) {
         {
             errors.push(
                 "spec.template.model.baseUrl: must be a valid http:// or https:// URL with a host"
+                    .to_string(),
+            );
+        }
+        Ok(url) if url.query().is_some() || url.fragment().is_some() => {
+            errors.push(
+                "spec.template.model.baseUrl: must not include a query string or fragment"
                     .to_string(),
             );
         }
@@ -474,13 +480,39 @@ mod tests {
 
     #[test]
     fn invalid_scheme_or_unparseable_model_base_url_fails() {
-        for bad_url in [
-            "ftp://api.example.com",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "api.example.com",
-            "not a url",
-            "https://",
+        for (bad_url, expected) in [
+            (
+                "ftp://api.example.com",
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL with a host",
+            ),
+            (
+                "file:///etc/passwd",
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL with a host",
+            ),
+            (
+                "javascript:alert(1)",
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL with a host",
+            ),
+            (
+                "api.example.com",
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL",
+            ),
+            (
+                "http://[invalid",
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL",
+            ),
+            (
+                "https://",
+                "spec.template.model.baseUrl: must be a valid http:// or https:// URL",
+            ),
+            (
+                "https://api.example.com/v1?api-version=2024",
+                "spec.template.model.baseUrl: must not include a query string or fragment",
+            ),
+            (
+                "https://api.example.com/v1#frag",
+                "spec.template.model.baseUrl: must not include a query string or fragment",
+            ),
         ] {
             let mut spec = minimal_agent_spec("img:v1");
             spec.template.model = Some(ModelConfig {
@@ -491,11 +523,10 @@ mod tests {
                 base_url: Some(bad_url.to_string()),
             });
             let errors = validate_agent(&spec);
-            assert_eq!(errors.len(), 1, "expected 1 error for `{bad_url:?}`");
-            assert!(
-                errors[0].starts_with("spec.template.model.baseUrl:"),
-                "unexpected error for `{bad_url:?}`: {:?}",
-                errors
+            assert_eq!(
+                errors,
+                vec![expected],
+                "unexpected errors for `{bad_url:?}`"
             );
         }
     }

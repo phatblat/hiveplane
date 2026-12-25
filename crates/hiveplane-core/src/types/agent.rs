@@ -187,7 +187,7 @@ pub struct ModelConfig {
 
     /// Upstream base URL the proxy forwards to instead of the provider's public API
     /// (an OpenAI-compatible server or a gateway). Used for openai, anthropic and
-    /// google; ignored for ollama; required for omp, where it is the gateway URL.
+    /// google; required for omp, where it is the gateway URL; rejected for ollama and custom.
     #[serde(default)]
     pub base_url: Option<String>,
 }
