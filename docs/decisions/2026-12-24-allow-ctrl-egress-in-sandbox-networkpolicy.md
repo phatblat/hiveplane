@@ -10,7 +10,7 @@ This decision extends [2026-12-24-connect-agent-proxies-to-ctrl](./2026-12-24-co
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
