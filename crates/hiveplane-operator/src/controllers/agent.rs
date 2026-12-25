@@ -216,10 +216,10 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
         .get_or_create(&agent_labels)
         .set(ready_replicas as i64);
 
-    let projected_usage = match ctx.ctrl_client.get_agent_usage(&name).await {
+    let projected_usage = match ctx.ctrl_client.get_agent_usage(&namespace, &name).await {
         Ok(usage) => project_agent_usage(agent, usage),
         Err(e) => {
-            warn!(agent = %name, error = %e, "ctrl: failed to fetch usage (non-fatal)");
+            warn!(namespace = %namespace, agent = %name, error = %e, "ctrl: failed to fetch usage (non-fatal)");
             None
         }
     };
@@ -244,8 +244,12 @@ async fn reconcile_inner(agent: &Agent, ctx: &Context) -> Result<Action> {
     );
 
     let ctrl_payload = build_ctrl_payload(agent, ctx.proxy_settings.default_fail_mode);
-    if let Err(e) = ctx.ctrl_client.push_agent_config(&name, ctrl_payload).await {
-        warn!(agent = %name, error = %e, "ctrl: failed to push config (non-fatal)");
+    if let Err(e) = ctx
+        .ctrl_client
+        .push_agent_config(&namespace, &name, ctrl_payload)
+        .await
+    {
+        warn!(namespace = %namespace, agent = %name, error = %e, "ctrl: failed to push config (non-fatal)");
     }
 
     Ok(Action::requeue(AGENT_RECONCILE_INTERVAL))

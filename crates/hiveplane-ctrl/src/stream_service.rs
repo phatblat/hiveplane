@@ -14,7 +14,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::agent_store::{AgentConfig, AgentStore};
+use crate::agent_store::{AgentConfig, AgentKey, AgentStore};
 use crate::auth::SharedToken;
 use crate::budget::BudgetLedger;
 use crate::workload_identity::{
@@ -58,19 +58,24 @@ impl AgentStreamServiceImpl {
 
 #[derive(Default)]
 pub struct ActiveAgentStreamRegistry {
-    active_agent_ids: std::sync::Mutex<HashSet<String>>,
+    active_streams: std::sync::Mutex<HashSet<(AgentKey, String)>>,
 }
 
 impl ActiveAgentStreamRegistry {
-    fn try_acquire(self: &Arc<Self>, agent_id: &str) -> Option<ActiveAgentStreamLease> {
-        let mut active_agent_ids = self
-            .active_agent_ids
+    fn try_acquire(
+        self: &Arc<Self>,
+        key: &AgentKey,
+        pod_name: &str,
+    ) -> Option<ActiveAgentStreamLease> {
+        let mut active_streams = self
+            .active_streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active_agent_ids.insert(agent_id.to_string()) {
+        let lease_key = (key.clone(), pod_name.to_string());
+        if active_streams.insert(lease_key.clone()) {
             Some(ActiveAgentStreamLease {
                 registry: Arc::clone(self),
-                agent_id: agent_id.to_string(),
+                lease_key,
             })
         } else {
             None
@@ -80,17 +85,17 @@ impl ActiveAgentStreamRegistry {
 
 struct ActiveAgentStreamLease {
     registry: Arc<ActiveAgentStreamRegistry>,
-    agent_id: String,
+    lease_key: (AgentKey, String),
 }
 
 impl Drop for ActiveAgentStreamLease {
     fn drop(&mut self) {
-        let mut active_agent_ids = self
+        let mut active_streams = self
             .registry
-            .active_agent_ids
+            .active_streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active_agent_ids.remove(&self.agent_id);
+        active_streams.remove(&self.lease_key);
     }
 }
 
@@ -164,7 +169,7 @@ async fn handle_stream(
     workload_identity_verifier: Option<Arc<dyn WorkloadIdentityVerifier>>,
     state_refresh_interval: Duration,
 ) {
-    let mut agent_id: Option<String> = None;
+    let mut agent_key: Option<AgentKey> = None;
     let mut pod_name: String = String::new();
     let mut active_stream_lease: Option<ActiveAgentStreamLease> = None;
     let mut config_rx: Option<broadcast::Receiver<Arc<AgentConfig>>> = None;
@@ -180,19 +185,23 @@ async fn handle_stream(
                 Some(Ok(m)) => m,
             },
             cfg = recv_config(&mut config_rx) => {
-                let id = agent_id.as_deref().unwrap_or("");
-                if !send_state(&tx, &ledger, id, &cfg).await {
+                let Some(key) = &agent_key else {
+                    continue;
+                };
+                if !send_state(&tx, &ledger, key, &cfg).await {
                     break;
                 }
                 continue;
             }
-            _ = refresh.tick(), if agent_id.is_some() => {
-                let id = agent_id.as_deref().unwrap_or("");
+            _ = refresh.tick(), if agent_key.is_some() => {
+                let Some(key) = &agent_key else {
+                    continue;
+                };
                 let cfg = store
-                    .get(id)
+                    .get(key)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                if !send_state(&tx, &ledger, id, &cfg).await {
+                if !send_state(&tx, &ledger, key, &cfg).await {
                     break;
                 }
                 continue;
@@ -202,11 +211,24 @@ async fn handle_stream(
         match msg.payload {
             Some(SidecarPayload::Handshake(h)) => {
                 tracing::info!(agent_id = %h.agent_id, ns = %h.namespace, pod = %h.pod_name, "ctrl: stream handshake");
-                if agent_id.is_some() {
+                if agent_key.is_some() {
                     tracing::warn!("ctrl: rejected repeated handshake on active stream");
                     let _ = tx
                         .send(Err(Status::failed_precondition(
                             "stream handshake already completed",
+                        )))
+                        .await;
+                    break;
+                }
+                if h.namespace.trim().is_empty() || h.agent_id.trim().is_empty() {
+                    tracing::warn!(
+                        agent_id = %h.agent_id,
+                        ns = %h.namespace,
+                        "ctrl: rejected handshake with blank namespace or agent_id"
+                    );
+                    let _ = tx
+                        .send(Err(Status::invalid_argument(
+                            "handshake requires non-empty namespace and agent_id",
                         )))
                         .await;
                     break;
@@ -232,11 +254,11 @@ async fn handle_stream(
                         break;
                     }
                 }
-                let Some(lease) =
-                    active_streams.try_acquire(&format!("{}/{}", h.agent_id, h.pod_name))
-                else {
+                let key = AgentKey::new(h.namespace.clone(), h.agent_id.clone());
+                let Some(lease) = active_streams.try_acquire(&key, &h.pod_name) else {
                     tracing::warn!(
-                        agent_id = %h.agent_id,
+                        agent_id = %key.agent_id,
+                        ns = %key.namespace,
                         pod = %h.pod_name,
                         "ctrl: rejected duplicate active agent stream"
                     );
@@ -245,28 +267,28 @@ async fn handle_stream(
                         .await;
                     break;
                 };
-                agent_id = Some(h.agent_id.clone());
+                agent_key = Some(key.clone());
                 pod_name = h.pod_name.clone();
                 active_stream_lease = Some(lease);
-                config_rx = Some(store.subscribe(&h.agent_id).await);
+                config_rx = Some(store.subscribe(&key).await);
 
                 let cfg = store
-                    .get(&h.agent_id)
+                    .get(&key)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                if !send_state(&tx, &ledger, &h.agent_id, &cfg).await {
+                if !send_state(&tx, &ledger, &key, &cfg).await {
                     break;
                 }
             }
             Some(SidecarPayload::Metering(event)) => {
-                let id = match &agent_id {
-                    Some(id) => id.clone(),
+                let key = match &agent_key {
+                    Some(key) => key.clone(),
                     None => continue,
                 };
                 let tokens = (event.prompt_tokens + event.output_tokens) as u64;
                 ledger
                     .record_for_pod(
-                        &id,
+                        &key,
                         &pod_name,
                         tokens,
                         event.cost_microdollars.max(0) as u64,
@@ -274,10 +296,10 @@ async fn handle_stream(
                     .await;
 
                 let cfg = store
-                    .get(&id)
+                    .get(&key)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                if !send_state(&tx, &ledger, &id, &cfg).await {
+                if !send_state(&tx, &ledger, &key, &cfg).await {
                     break;
                 }
                 let _ = tx
@@ -289,8 +311,8 @@ async fn handle_stream(
                     .await;
             }
             Some(SidecarPayload::Snapshot(snapshot)) => {
-                let id = match &agent_id {
-                    Some(id) => id.clone(),
+                let key = match &agent_key {
+                    Some(key) => key.clone(),
                     None => {
                         tracing::debug!("ctrl: ignored usage snapshot before handshake");
                         continue;
@@ -307,14 +329,14 @@ async fn handle_stream(
                     snapshot.oldest_cost_timestamp_ms,
                 );
                 ledger
-                    .ingest_snapshot_for_pod(&id, &pod_name, tokens, cost, token_age, cost_age)
+                    .ingest_snapshot_for_pod(&key, &pod_name, tokens, cost, token_age, cost_age)
                     .await;
 
                 let cfg = store
-                    .get(&id)
+                    .get(&key)
                     .await
                     .unwrap_or_else(|| Arc::new(AgentConfig::default()));
-                if !send_state(&tx, &ledger, &id, &cfg).await {
+                if !send_state(&tx, &ledger, &key, &cfg).await {
                     break;
                 }
             }
@@ -322,8 +344,8 @@ async fn handle_stream(
         }
     }
 
-    if let Some(id) = &agent_id {
-        tracing::info!(agent_id = %id, "ctrl: stream closed");
+    if let Some(key) = &agent_key {
+        tracing::info!(agent = %key, "ctrl: stream closed");
     }
     drop(active_stream_lease);
 }
@@ -356,12 +378,12 @@ async fn recv_config(rx: &mut Option<broadcast::Receiver<Arc<AgentConfig>>>) -> 
 async fn send_state(
     tx: &mpsc::Sender<Result<CtrlMessage, Status>>,
     ledger: &BudgetLedger,
-    id: &str,
+    key: &AgentKey,
     cfg: &AgentConfig,
 ) -> bool {
     let (rem_tokens, rem_cost) = ledger
         .remaining(
-            id,
+            key,
             cfg.max_tokens_per_hour,
             cfg.max_cost_per_day_microdollars,
         )
@@ -535,7 +557,7 @@ mod tests {
 
         store
             .upsert(
-                "agent-a",
+                &AgentKey::new("default", "agent-a"),
                 AgentConfig {
                     max_tokens_per_hour: Some(10_000),
                     fail_mode: "open".into(),
@@ -662,7 +684,7 @@ mod tests {
 
         store
             .upsert(
-                "agent-a",
+                &AgentKey::new("default", "agent-a"),
                 AgentConfig {
                     max_tokens_per_hour: Some(10_000),
                     fail_mode: "open".into(),
@@ -782,7 +804,7 @@ mod tests {
 
         store
             .upsert(
-                "agent-b",
+                &AgentKey::new("default", "agent-b"),
                 AgentConfig {
                     max_tokens_per_hour: Some(1_000),
                     fail_mode: "open".into(),
@@ -844,7 +866,7 @@ mod tests {
 
         store
             .upsert(
-                "agent-snapshot",
+                &AgentKey::new("default", "agent-snapshot"),
                 AgentConfig {
                     max_tokens_per_hour: Some(5_000),
                     fail_mode: "open".into(),
@@ -903,7 +925,7 @@ mod tests {
 
         store
             .upsert(
-                "agent-negative-cost",
+                &AgentKey::new("default", "agent-negative-cost"),
                 AgentConfig {
                     max_cost_per_day_microdollars: Some(5_000_000),
                     fail_mode: "open".into(),
@@ -1018,7 +1040,10 @@ mod tests {
         next_state(&mut s1, Duration::from_secs(2)).await;
         next_state(&mut s2, Duration::from_secs(2)).await;
 
-        assert_eq!(ledger.snapshot("agent").await.0, 20);
+        assert_eq!(
+            ledger.snapshot(&AgentKey::new("default", "agent")).await.0,
+            20
+        );
     }
 
     #[tokio::test]
@@ -1061,7 +1086,13 @@ mod tests {
         next_state(&mut s1, Duration::from_secs(2)).await;
         next_state(&mut s2, Duration::from_secs(2)).await;
 
-        assert_eq!(ledger.snapshot("agent-snap").await.0, 200);
+        assert_eq!(
+            ledger
+                .snapshot(&AgentKey::new("default", "agent-snap"))
+                .await
+                .0,
+            200
+        );
         drop(tx1);
         drop(tx2);
     }
@@ -1080,7 +1111,7 @@ mod tests {
 
         store
             .upsert(
-                "agent",
+                &AgentKey::new("default", "agent"),
                 AgentConfig {
                     allowed_models: vec!["gpt-4o".into()],
                     ..Default::default()
@@ -1099,7 +1130,7 @@ mod tests {
             spawn_test_server_with_refresh(Duration::from_millis(100)).await;
         store
             .upsert(
-                "agent",
+                &AgentKey::new("default", "agent"),
                 AgentConfig {
                     max_tokens_per_hour: Some(5),
                     ..Default::default()
@@ -1119,7 +1150,9 @@ mod tests {
                 .allow_traffic
         );
 
-        ledger.record("agent", 10, 0).await;
+        ledger
+            .record(&AgentKey::new("default", "agent"), 10, 0)
+            .await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         loop {
@@ -1137,7 +1170,7 @@ mod tests {
         let (mut client, store, ledger) = spawn_test_server().await;
         store
             .upsert(
-                "agent",
+                &AgentKey::new("default", "agent"),
                 AgentConfig {
                     max_tokens_per_hour: Some(5),
                     budget_blocks: false,
@@ -1145,7 +1178,9 @@ mod tests {
                 },
             )
             .await;
-        ledger.record("agent", 10, 0).await;
+        ledger
+            .record(&AgentKey::new("default", "agent"), 10, 0)
+            .await;
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         tx.send(handshake_message("agent", "p1")).await.unwrap();
         let mut stream = client
@@ -1214,7 +1249,129 @@ mod tests {
         .unwrap();
         let _ = next_state(&mut stream, Duration::from_secs(2)).await;
 
-        assert_eq!(ledger.snapshot("agent-expired").await, (0, 0));
+        assert_eq!(
+            ledger
+                .snapshot(&AgentKey::new("default", "agent-expired"))
+                .await,
+            (0, 0)
+        );
         drop(tx);
+    }
+
+    fn namespaced_handshake_message(namespace: &str, agent: &str, pod: &str) -> SidecarMessage {
+        SidecarMessage {
+            payload: Some(SP::Handshake(Handshake {
+                agent_id: agent.into(),
+                namespace: namespace.into(),
+                task_id: "".into(),
+                pod_name: pod.into(),
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_agent_and_pod_in_different_namespaces_stream_independently() {
+        let (mut client, store, ledger) = spawn_test_server().await;
+        let key_a = AgentKey::new("ns-a", "agent-a");
+        let key_b = AgentKey::new("ns-b", "agent-a");
+
+        store
+            .upsert(
+                &key_a,
+                AgentConfig {
+                    max_tokens_per_hour: Some(1_000),
+                    allowed_models: vec!["gpt-4o".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+        store
+            .upsert(
+                &key_b,
+                AgentConfig {
+                    max_tokens_per_hour: Some(5_000),
+                    allowed_models: vec!["claude-sonnet-4".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let (tx_a, rx_a) = tokio::sync::mpsc::channel(8);
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel(8);
+        tx_a.send(namespaced_handshake_message("ns-a", "agent-a", "pod-1"))
+            .await
+            .unwrap();
+        tx_b.send(namespaced_handshake_message("ns-b", "agent-a", "pod-1"))
+            .await
+            .unwrap();
+
+        let mut stream_a = client
+            .stream(ReceiverStream::new(rx_a))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut stream_b = client
+            .stream(ReceiverStream::new(rx_b))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let initial_a = next_state(&mut stream_a, Duration::from_secs(2)).await;
+        let initial_b = next_state(&mut stream_b, Duration::from_secs(2)).await;
+        assert_eq!(initial_a.allowed_models, vec!["gpt-4o".to_string()]);
+        assert_eq!(initial_a.budget_remaining_tokens, 1_000);
+        assert_eq!(
+            initial_b.allowed_models,
+            vec!["claude-sonnet-4".to_string()]
+        );
+        assert_eq!(initial_b.budget_remaining_tokens, 5_000);
+
+        tx_a.send(metering_message(400)).await.unwrap();
+        let updated_a = next_state(&mut stream_a, Duration::from_secs(2)).await;
+        assert_eq!(updated_a.budget_remaining_tokens, 600);
+        assert_eq!(ledger.snapshot(&key_a).await, (400, 0));
+        assert_eq!(ledger.snapshot(&key_b).await, (0, 0));
+
+        tx_b.send(metering_message(50)).await.unwrap();
+        let updated_b = next_state(&mut stream_b, Duration::from_secs(2)).await;
+        assert_eq!(updated_b.budget_remaining_tokens, 4_950);
+        assert_eq!(ledger.snapshot(&key_a).await, (400, 0));
+        assert_eq!(ledger.snapshot(&key_b).await, (50, 0));
+
+        drop(tx_a);
+        drop(tx_b);
+    }
+
+    #[tokio::test]
+    async fn blank_namespace_or_agent_id_in_handshake_is_rejected() {
+        let (mut client, _store, _ledger) = spawn_test_server().await;
+
+        for (namespace, agent_id) in [
+            ("", "agent-a"),
+            ("   ", "agent-a"),
+            ("default", ""),
+            ("default", "   "),
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tx.send(namespaced_handshake_message(namespace, agent_id, "pod-1"))
+                .await
+                .unwrap();
+            drop(tx);
+
+            let mut stream = client
+                .stream(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            let err = stream
+                .message()
+                .await
+                .expect_err("blank handshake identity should fail");
+            assert_eq!(
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "for namespace={namespace:?} agent_id={agent_id:?}"
+            );
+        }
     }
 }

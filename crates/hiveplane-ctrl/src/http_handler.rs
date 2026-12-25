@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::agent_store::{AgentConfig, AgentStore};
+use crate::agent_store::{AgentConfig, AgentKey, AgentStore};
 use crate::auth::SharedToken;
 use crate::budget::{BudgetLedger, usd_to_microdollars};
 
@@ -56,8 +56,14 @@ pub fn router_with_auth_and_ledger(
     shared_token: Option<SharedToken>,
 ) -> Router {
     Router::new()
-        .route("/internal/agents/{agent_id}/config", post(put_agent_config))
-        .route("/internal/agents/{agent_id}/usage", get(get_agent_usage))
+        .route(
+            "/internal/agents/{namespace}/{agent_id}/config",
+            post(put_agent_config),
+        )
+        .route(
+            "/internal/agents/{namespace}/{agent_id}/usage",
+            get(get_agent_usage),
+        )
         .with_state(HttpState {
             store,
             ledger,
@@ -67,15 +73,23 @@ pub fn router_with_auth_and_ledger(
 
 async fn put_agent_config(
     State(state): State<HttpState>,
-    Path(agent_id): Path<String>,
+    Path((namespace, agent_id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    if let Some(shared_token) = &state.shared_token {
-        if !shared_token.validate_http_headers(&headers) {
-            tracing::warn!(agent_id = %agent_id, "ctrl: rejected unauthenticated config update");
-            return StatusCode::UNAUTHORIZED;
-        }
+    if let Some(shared_token) = &state.shared_token
+        && !shared_token.validate_http_headers(&headers)
+    {
+        tracing::warn!(
+            namespace = %namespace,
+            agent_id = %agent_id,
+            "ctrl: rejected unauthenticated config update"
+        );
+        return StatusCode::UNAUTHORIZED;
+    }
+
+    if namespace.trim().is_empty() || agent_id.trim().is_empty() {
+        return StatusCode::BAD_REQUEST;
     }
 
     let body = match serde_json::from_slice::<AgentConfigRequest>(&body) {
@@ -95,24 +109,38 @@ async fn put_agent_config(
         fail_mode: body.fail_mode.unwrap_or_else(|| "open".into()),
         budget_blocks: body.budget.as_ref().and_then(|b| b.action.as_deref()) != Some("alert"),
     };
-    state.store.upsert(&agent_id, config).await;
-    tracing::info!(agent_id = %agent_id, "ctrl: agent config updated");
+    let key = AgentKey::new(namespace, agent_id);
+    state.store.upsert(&key, config).await;
+    tracing::info!(
+        namespace = %key.namespace,
+        agent_id = %key.agent_id,
+        "ctrl: agent config updated"
+    );
     StatusCode::OK
 }
 
 async fn get_agent_usage(
     State(state): State<HttpState>,
-    Path(agent_id): Path<String>,
+    Path((namespace, agent_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<AgentUsageResponse>, StatusCode> {
-    if let Some(shared_token) = &state.shared_token {
-        if !shared_token.validate_http_headers(&headers) {
-            tracing::warn!(agent_id = %agent_id, "ctrl: rejected unauthenticated usage read");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+    if let Some(shared_token) = &state.shared_token
+        && !shared_token.validate_http_headers(&headers)
+    {
+        tracing::warn!(
+            namespace = %namespace,
+            agent_id = %agent_id,
+            "ctrl: rejected unauthenticated usage read"
+        );
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let (tokens_this_hour, cost_microdollars_today) = state.ledger.snapshot(&agent_id).await;
+    if namespace.trim().is_empty() || agent_id.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let key = AgentKey::new(namespace, agent_id);
+    let (tokens_this_hour, cost_microdollars_today) = state.ledger.snapshot(&key).await;
     Ok(Json(AgentUsageResponse {
         tokens_this_hour,
         cost_microdollars_today,
@@ -139,7 +167,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/internal/agents/agent-a/config")
+                    .uri("/internal/agents/default/agent-a/config")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"budget":{"max_tokens_per_hour":100000},"fail_mode":"open"}"#,
@@ -150,7 +178,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
-        let cfg = store.get("agent-a").await.expect("config should exist");
+        let cfg = store
+            .get(&AgentKey::new("default", "agent-a"))
+            .await
+            .expect("config should exist");
         assert_eq!(cfg.max_tokens_per_hour, Some(100_000));
         assert_eq!(cfg.fail_mode, "open");
     }
@@ -164,7 +195,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/internal/agents/agent-b/config")
+                    .uri("/internal/agents/default/agent-b/config")
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -173,7 +204,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
-        let cfg = store.get("agent-b").await.expect("config should exist");
+        let cfg = store
+            .get(&AgentKey::new("default", "agent-b"))
+            .await
+            .expect("config should exist");
         assert!(cfg.max_tokens_per_hour.is_none());
         assert_eq!(cfg.fail_mode, "open");
         assert_eq!(cfg.safety_mode, "monitor");
@@ -183,7 +217,9 @@ mod tests {
     async fn get_usage_returns_current_ledger_snapshot_when_authenticated() {
         let store = make_store().await;
         let ledger = crate::budget::BudgetLedger::new();
-        ledger.record("agent-a", 321, 654).await;
+        ledger
+            .record(&AgentKey::new("default", "agent-a"), 321, 654)
+            .await;
         let app = router_with_auth_and_ledger(
             Arc::clone(&store),
             Arc::clone(&ledger),
@@ -194,7 +230,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
-                    .uri("/internal/agents/agent-a/usage")
+                    .uri("/internal/agents/default/agent-a/usage")
                     .header("authorization", "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -227,7 +263,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
-                    .uri("/internal/agents/agent-a/usage")
+                    .uri("/internal/agents/default/agent-a/usage")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -251,7 +287,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method(Method::POST)
-                        .uri("/internal/agents/agent-action/config")
+                        .uri("/internal/agents/default/agent-action/config")
                         .header("content-type", "application/json")
                         .body(Body::from(action_json))
                         .unwrap(),
@@ -259,8 +295,141 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
-            let cfg = store.get("agent-action").await.expect("config stored");
+            let cfg = store
+                .get(&AgentKey::new("default", "agent-action"))
+                .await
+                .expect("config stored");
             assert_eq!(cfg.budget_blocks, expected_blocks, "for {action_json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn same_agent_name_in_different_namespaces_has_isolated_config_and_usage() {
+        let store = make_store().await;
+        let ledger = crate::budget::BudgetLedger::new();
+        ledger
+            .record(&AgentKey::new("ns-a", "agent-a"), 111, 222)
+            .await;
+        ledger
+            .record(&AgentKey::new("ns-b", "agent-a"), 333, 444)
+            .await;
+        let app = router_with_auth_and_ledger(Arc::clone(&store), Arc::clone(&ledger), None);
+
+        let resp_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/agents/ns-a/agent-a/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"budget":{"max_tokens_per_hour":1000}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+
+        let resp_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/internal/agents/ns-b/agent-a/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"budget":{"max_tokens_per_hour":2000}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+
+        assert_eq!(
+            store
+                .get(&AgentKey::new("ns-a", "agent-a"))
+                .await
+                .unwrap()
+                .max_tokens_per_hour,
+            Some(1000)
+        );
+        assert_eq!(
+            store
+                .get(&AgentKey::new("ns-b", "agent-a"))
+                .await
+                .unwrap()
+                .max_tokens_per_hour,
+            Some(2000)
+        );
+
+        let usage_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/agents/ns-a/agent-a/usage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage_a.status(), StatusCode::OK);
+        let body_a = to_bytes(usage_a.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body_a).unwrap(),
+            serde_json::json!({
+                "tokensThisHour": 111,
+                "costMicrodollarsToday": 222,
+            })
+        );
+
+        let usage_b = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/agents/ns-b/agent-a/usage")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage_b.status(), StatusCode::OK);
+        let body_b = to_bytes(usage_b.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body_b).unwrap(),
+            serde_json::json!({
+                "tokensThisHour": 333,
+                "costMicrodollarsToday": 444,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn whitespace_path_segments_return_bad_request() {
+        let store = make_store().await;
+        let app = router(store);
+
+        for (method, uri) in [
+            (Method::POST, "/internal/agents/%20/agent-a/config"),
+            (Method::POST, "/internal/agents/default/%20/config"),
+            (Method::GET, "/internal/agents/%20/agent-a/usage"),
+            (Method::GET, "/internal/agents/default/%20/usage"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(if method == Method::POST {
+                            Body::from("{}")
+                        } else {
+                            Body::empty()
+                        })
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {method} {uri}");
         }
     }
 }
