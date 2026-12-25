@@ -37,3 +37,11 @@ Matching only an exact `"models"` path segment, rejecting paths with multiple `"
 
 - **Decode percent-escapes iteratively and re-validate. Rejected.** Upstream proxies or servers may differ in how many times they decode; rejecting `%` outright on Gemini paths is simpler and removes ambiguity.
 - **Keep `rsplit_once` and only check for a leading `/`. Rejected.** Still leaves repeated `models/` segments ambiguous between proxy allowlist checking and upstream routing.
+
+## References
+
+- [2026-12-24-connect-agent-proxies-to-ctrl](./2026-12-24-connect-agent-proxies-to-ctrl.md) — parent decision introducing Gemini path model extraction.
+
+## Errata
+
+- 2026-12-24: Clause 1 checks `%` on both the raw request URI path (`req.uri().path()`) and the decoded path and also rejects ASCII control characters (`\t`, `\n`, `\r`, etc.) before building `upstream_url` or reading the request body, so single-encoded sequences like `.%09.` cannot bypass dot-segment checks. Clause 2 preserves a trailing `models` segment with no following slash (such as `GET /v1beta/models`) as `Ok(None)` so model listing continues to work, rejecting empty segments after `models/` (`models/`, `models/:generateContent`). The decision is unchanged.

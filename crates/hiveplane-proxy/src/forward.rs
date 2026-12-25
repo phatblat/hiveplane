@@ -52,6 +52,18 @@ pub async fn forward_request(
 ) -> Result<Response<Body>, ProxyError> {
     let method = req.method().clone();
 
+    // Validate Gemini paths before building `upstream_url`, buffering the body, or consuming
+    // one-shot recovery state. Checking `req.uri().path()` catches single-encoded escapes
+    // (e.g. `%09`, `%2f`) that Axum's `Path<String>` already decoded into `path`.
+    if *provider == Provider::Gemini {
+        if req.uri().path().contains('%') {
+            return Err(ProxyError::InvalidRequest(
+                "gemini request path must not contain percent-encoded sequences".to_string(),
+            ));
+        }
+        validate_gemini_path(path)?;
+    }
+
     // Build upstream URL
     let base = provider.upstream_base_url(&state.config);
     let mut upstream_url = format!(
@@ -541,15 +553,7 @@ fn parse_model_name(
     body_bytes: &[u8],
 ) -> Result<String, ProxyError> {
     if *provider == Provider::Gemini {
-        // The upstream URL is this path, concatenated; characters that URL parsing reads as a
-        // percent-escape, fragment, query or dot segment would let it reach a different model
-        // than the one named.
-        if path.contains(['%', '#', '?', '\\']) || path.split('/').any(|s| s == "." || s == "..") {
-            return Err(ProxyError::InvalidRequest(
-                "gemini request path must not contain %, #, ?, backslashes or dot segments"
-                    .to_string(),
-            ));
-        }
+        validate_gemini_path(path)?;
         if let Some(model) = gemini_model_from_path(path)? {
             return Ok(model);
         }
@@ -590,6 +594,21 @@ fn parse_model_name(
     }
 
     Ok("unknown".to_string())
+}
+
+/// Reject characters and segments that URL parsing could interpret as percent-escapes,
+/// control-char removals (`\t`/`\n`/`\r`), fragments, queries, or path traversals.
+fn validate_gemini_path(path: &str) -> Result<(), ProxyError> {
+    if path.contains(['%', '#', '?', '\\'])
+        || path.chars().any(|c| c.is_ascii_control())
+        || path.split('/').any(|s| s == "." || s == "..")
+    {
+        return Err(ProxyError::InvalidRequest(
+            "gemini request path must not contain %, #, ?, backslashes, control characters or dot segments"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The model in a Gemini URL path: `.../models/<model>[:<method>]`.
@@ -811,6 +830,8 @@ mod tests {
             "/v1beta/models/pro:generateContent?models/flash",
             "/v1beta/models/flash/../../models/pro:generateContent",
             "/v1beta/models/./pro:generateContent",
+            "v1beta/models/flash/.\t./pro:generateContent",
+            "v1beta/models/flash/.\n./pro:generateContent",
             "v1beta/models/flash/%2e%2e/%2e%2e/models/pro:generateContent",
             "v1beta/models/flash%2fpro:generateContent",
             "v1beta/models/flash/%252e%252e/%252e%252e/models/pro:generateContent",

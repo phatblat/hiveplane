@@ -720,8 +720,10 @@ async fn gemini_double_encoded_and_repeated_models_paths_are_rejected_with_400()
     let client = reqwest::Client::new();
 
     for path in [
-        "/gemini/v1beta/models/flash/%252e%252e/%252e%252e/models/pro:generateContent",
+        "/gemini/v1beta/models/flash/%252e%252e/pro:generateContent",
         "/gemini/v1beta/models/flash%252fpro:generateContent",
+        "/gemini/v1beta/models/flash%2fpro:generateContent",
+        "/gemini/v1beta/models/flash/.%09./pro:generateContent",
         "/gemini/v1beta/models/flash/models/pro:generateContent",
     ] {
         let resp = client
