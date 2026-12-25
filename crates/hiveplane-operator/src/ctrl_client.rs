@@ -18,6 +18,8 @@ pub struct AgentConfigPayload {
 pub struct BudgetPayload {
     pub max_tokens_per_hour: Option<u64>,
     pub max_cost_per_day: Option<f64>,
+    /// `pause`, `alert` or `throttle`; ctrl blocks traffic on a spent budget unless it is `alert`.
+    pub action: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -115,6 +117,7 @@ mod tests {
             budget: Some(BudgetPayload {
                 max_tokens_per_hour: Some(100_000),
                 max_cost_per_day: Some(5.0),
+                action: Some("alert".into()),
             }),
             allowed_models: Some(vec!["gpt-4o".into()]),
             safety_mode: Some("monitor".into()),
@@ -123,6 +126,7 @@ mod tests {
         let json = serde_json::to_string(&payload).unwrap();
         assert!(json.contains("max_tokens_per_hour"));
         assert!(json.contains("100000"));
+        assert!(json.contains(r#""action":"alert""#));
     }
 
     #[test]

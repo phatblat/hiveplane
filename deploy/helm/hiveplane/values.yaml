@@ -41,6 +41,11 @@ proxy:
   image:
     repository: "hiveplane-proxy"
     tag: ""  # defaults to .Chart.AppVersion
+  # Model prices that replace or extend the table embedded in the proxy, in USD per 1M tokens.
+  # Every agent's proxy gets them. With maxCostPerDay set, a model with no price is refused.
+  # pricing:
+  #   gpt-5: {input_per_million: 1.25, output_per_million: 10.0}
+  pricing: {}
 
 ctrl:
   image:

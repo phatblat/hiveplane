@@ -161,6 +161,9 @@ async fn main() -> Result<()> {
     let proxy_settings = hiveplane_operator::context::ProxySettings {
         ctrl_grpc_url,
         default_fail_mode,
+        pricing_json: std::env::var("HIVEPLANE_PROXY_PRICING_JSON")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty()),
     };
     let ctrl_shared_token = std::env::var("HIVEPLANE_CTRL_SHARED_TOKEN").ok();
     let ctrl_client = Arc::new(

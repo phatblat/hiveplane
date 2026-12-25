@@ -27,6 +27,7 @@ fn proxy_settings() -> ProxySettings {
     ProxySettings {
         ctrl_grpc_url: "http://hiveplane-ctrl:9090".to_string(),
         default_fail_mode: FailMode::Open,
+        pricing_json: None,
     }
 }
 
@@ -492,6 +493,7 @@ fn ctrl_payload_maps_budget_spec() {
     let budget = payload.budget.expect("budget should be present");
     assert_eq!(budget.max_tokens_per_hour, Some(5_000));
     assert_eq!(budget.max_cost_per_day, Some(10.0));
+    assert_eq!(budget.action.as_deref(), Some("alert"));
     assert_eq!(
         payload.allowed_models.as_deref(),
         Some(["gpt-4o".to_string()].as_slice())
@@ -635,6 +637,28 @@ fn agent_fail_mode_overrides_the_operator_default() {
     assert!(env.iter().any(|var| {
         var.name == "HIVEPLANE_FAIL_MODE" && var.value.as_deref() == Some("closed")
     }));
+}
+
+#[test]
+fn proxy_env_carries_pricing_json_when_set() {
+    let agent = make_agent("priced-agent");
+    let json = r#"{"m1":{"input_per_million":1.0,"output_per_million":2.0}}"#;
+    let settings = ProxySettings {
+        pricing_json: Some(json.to_string()),
+        ..proxy_settings()
+    };
+
+    let dep =
+        build_deployment(&agent, "default", 1, &settings, None).expect("deployment should build");
+    let env = pod_spec(&dep).containers[1].env.clone().unwrap();
+    assert!(
+        env.iter().any(|var| {
+            var.name == "HIVEPLANE_PRICING_JSON" && var.value.as_deref() == Some(json)
+        })
+    );
+
+    let plain = proxy_env_of(&agent);
+    assert!(plain.iter().all(|var| var.name != "HIVEPLANE_PRICING_JSON"));
 }
 
 #[test]

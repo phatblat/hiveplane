@@ -428,6 +428,14 @@ fn build_ctrl_payload(
     let budget = agent.spec.budget.as_ref().map(|b| BudgetPayload {
         max_tokens_per_hour: b.max_tokens_per_hour.map(|v| v as u64),
         max_cost_per_day: b.max_cost_per_day,
+        action: b.action.as_ref().map(|action| {
+            match action {
+                BudgetAction::Pause => "pause",
+                BudgetAction::Alert => "alert",
+                BudgetAction::Throttle => "throttle",
+            }
+            .to_string()
+        }),
     });
     let allowed_models = agent
         .spec
@@ -752,6 +760,14 @@ fn build_proxy_env(
             ..Default::default()
         },
     ];
+
+    if let Some(pricing_json) = &proxy_settings.pricing_json {
+        proxy_env.push(EnvVar {
+            name: "HIVEPLANE_PRICING_JSON".into(),
+            value: Some(pricing_json.clone()),
+            ..Default::default()
+        });
+    }
 
     if ctrl_shared_token.is_some_and(|token| !token.is_empty()) {
         proxy_env.push(EnvVar {
