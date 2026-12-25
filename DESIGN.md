@@ -10,7 +10,7 @@ Upstream Hiveplane plus the changes below. [README.md](README.md) describes upst
 
 An Agent's `spec.template.model.secretRef` names a Secret whose `api-key` value the operator sets in the proxy sidecar's environment as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` or `OMP_GATEWAY_API_KEY`, according to `provider`. Upstream mounted the Secret as files the proxy never read, so no cloud route was registered.
 
-`spec.template.model.baseUrl` is new. It reaches the proxy as `<PROVIDER>_BASE_URL` and replaces the provider's public API as the upstream.
+`spec.template.model.baseUrl` is new. It reaches the proxy as `<PROVIDER>_BASE_URL` and replaces the provider's public API as the upstream. Admission rejects `baseUrl` on providers that ignore it (`ollama`, `custom`), rejects blank values, whitespace, control characters, and non-`http`/`https` or hostless URLs, and `build_proxy_env` trims it defensively. See [2026-12-24-validate-and-trim-model-baseurl](docs/decisions/2026-12-24-validate-and-trim-model-baseurl.md).
 
 ### The `omp` provider
 

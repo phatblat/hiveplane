@@ -701,3 +701,60 @@ fn build_deployment_injects_pod_name_downward_api_into_proxy_env() {
         .expect("HIVEPLANE_POD_NAME should come from Downward API fieldRef");
     assert_eq!(field_ref.field_path, "metadata.name");
 }
+
+#[test]
+fn build_proxy_env_trims_padded_model_base_url_and_omits_blank() {
+    let mut padded = make_agent("padded-url");
+    padded.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::OpenAI,
+        name: "local-model".to_string(),
+        secret_ref: None,
+        base_url: Some("  http://host.docker.internal:8002  ".to_string()),
+    });
+    let env = build_proxy_env(&padded, "padded-url", "default", &proxy_settings(), None);
+    assert!(env.iter().any(|var| {
+        var.name == "OPENAI_BASE_URL"
+            && var.value.as_deref() == Some("http://host.docker.internal:8002")
+    }));
+
+    let mut blank = make_agent("blank-url");
+    blank.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::OpenAI,
+        name: "local-model".to_string(),
+        secret_ref: None,
+        base_url: Some("   ".to_string()),
+    });
+    let env = build_proxy_env(&blank, "blank-url", "default", &proxy_settings(), None);
+    assert!(env.iter().all(|var| var.name != "OPENAI_BASE_URL"));
+}
+
+#[test]
+fn build_deployment_rejects_invalid_or_unsupported_model_base_url() {
+    let mut invalid = make_agent("bad-url");
+    invalid.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::OpenAI,
+        name: "gpt-4o".to_string(),
+        secret_ref: None,
+        base_url: Some("ftp://api.example.com".to_string()),
+    });
+    let err = build_deployment(&invalid, "default", 1, &proxy_settings(), None)
+        .expect_err("invalid baseUrl should fail deployment validation");
+    assert!(matches!(err, Error::Validation(_)));
+    assert!(format!("{err}").contains("spec.template.model.baseUrl"));
+
+    let mut ollama = make_agent("ollama-url");
+    ollama.spec.template.model = Some(ModelConfig {
+        profile_ref: None,
+        provider: Provider::Ollama,
+        name: "llama3".to_string(),
+        secret_ref: None,
+        base_url: Some("http://localhost:11434".to_string()),
+    });
+    let err = build_deployment(&ollama, "default", 1, &proxy_settings(), None)
+        .expect_err("ollama baseUrl should fail deployment validation");
+    assert!(matches!(err, Error::Validation(_)));
+    assert!(format!("{err}").contains("not supported for provider `ollama`"));
+}
