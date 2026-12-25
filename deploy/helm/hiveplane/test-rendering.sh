@@ -101,10 +101,24 @@ SHARED_COUNT=$(echo "$SHARED_SECRETS" | grep -cE '^kind: Secret$' || true)
 [ "$SHARED_COUNT" -eq 3 ] || fail "expected 3 hiveplane-ctrl-shared-token Secrets, got $SHARED_COUNT"
 SHARED_NAME_COUNT=$(echo "$SHARED_SECRETS" | grep -cE '^  name: hiveplane-ctrl-shared-token$' || true)
 [ "$SHARED_NAME_COUNT" -eq 3 ] || fail "expected 3 Secrets named hiveplane-ctrl-shared-token, got $SHARED_NAME_COUNT"
+SHARED_VAL_COUNT=$(echo "$SHARED_SECRETS" | grep -cE '^  shared-token: "test-token"$' || true)
+[ "$SHARED_VAL_COUNT" -eq 3 ] || fail "expected 3 Secrets carrying shared-token value, got $SHARED_VAL_COUNT"
 for ns in hiveplane tenant-a tenant-b; do
   echo "$SHARED_SECRETS" | grep -qE "^  namespace: ${ns}$" \
     || fail "expected hiveplane-ctrl-shared-token Secret in namespace $ns"
 done
+
+echo "--- ctrl.sharedToken with default watchNamespaces renders 1 Secret in release namespace"
+DEFAULT_NS_SECRET=$(helm template hp . \
+  --set ctrl.sharedToken=test-token \
+  --namespace hiveplane \
+  --show-only templates/ctrl-shared-token-secret.yaml)
+DEFAULT_NS_COUNT=$(echo "$DEFAULT_NS_SECRET" | grep -cE '^kind: Secret$' || true)
+[ "$DEFAULT_NS_COUNT" -eq 1 ] || fail "expected 1 Secret with default watchNamespaces, got $DEFAULT_NS_COUNT"
+echo "$DEFAULT_NS_SECRET" | grep -qE '^  namespace: hiveplane$' \
+  || fail "expected default Secret in release namespace hiveplane"
+echo "$DEFAULT_NS_SECRET" | grep -qE '^  shared-token: "test-token"$' \
+  || fail "expected default Secret to carry shared-token value"
 
 echo "--- ctrl.sharedToken deduplicates release and repeated watchNamespaces"
 DEDUP_SECRETS=$(helm template hp . \
