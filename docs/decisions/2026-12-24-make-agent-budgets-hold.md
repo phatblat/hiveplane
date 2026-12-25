@@ -61,6 +61,7 @@ Enforcement has to be re-evaluated whenever either input changes, which is why c
 - [2026-12-24-harden-omp-cost-fallback-and-pricing-validation](./2026-12-24-harden-omp-cost-fallback-and-pricing-validation.md) — hardens `PiCost.total`, zero-cost `omp` fallback with prefix stripping, startup validation of `HIVEPLANE_PROXY_PRICING_JSON`, and microdollar rounding.
 - [2026-12-24-fix-multi-replica-snapshot-accounting-in-ctrl](./2026-12-24-fix-multi-replica-snapshot-accounting-in-ctrl.md) — tracks per-pod rolling windows, preserves event age across reconnect snapshots, and injects `HIVEPLANE_POD_NAME` via the Downward API.
 - [2026-12-25-key-ctrl-budgets-by-namespace-and-agent](./2026-12-25-key-ctrl-budgets-by-namespace-and-agent.md) — keys `ctrl` configs, budgets, active stream leases, checkpoints, and internal HTTP routes by `(namespace, agent_id)`.
+- [2026-12-25-implement-the-throttle-budget-action](./2026-12-25-implement-the-throttle-budget-action.md) — implements `action: throttle` as proxy-side sliding-window request rate limiting (`throttleRequestsPerMinute`, default `1`) while keeping replicas running.
 
 ## Errata
 
@@ -68,3 +69,4 @@ Enforcement has to be re-evaluated whenever either input changes, which is why c
 - 2026-12-24: Extended by [2026-12-24-harden-omp-cost-fallback-and-pricing-validation](./2026-12-24-harden-omp-cost-fallback-and-pricing-validation.md).
 - 2026-12-24: Extended by [2026-12-24-fix-multi-replica-snapshot-accounting-in-ctrl](./2026-12-24-fix-multi-replica-snapshot-accounting-in-ctrl.md).
 - 2026-12-25: Extended by [2026-12-25-key-ctrl-budgets-by-namespace-and-agent](./2026-12-25-key-ctrl-budgets-by-namespace-and-agent.md).
+- 2026-12-25: Clause 4 treatment of `action: throttle` superseded by [2026-12-25-implement-the-throttle-budget-action](./2026-12-25-implement-the-throttle-budget-action.md).
