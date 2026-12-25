@@ -6,7 +6,7 @@ Admission (`validate_agent` in `crates/hiveplane-operator/src/webhook/validate.r
 
 ## Status
 
-This is a proposal that is **awaiting review**.
+This is a proposal that is **accepted**.
 
 ## Assumptions and Constraints
 
