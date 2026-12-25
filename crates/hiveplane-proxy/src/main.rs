@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
                 ctrl_address.clone(),
                 agent_name.clone(),
                 namespace.clone(),
-                config.hostname.clone().unwrap_or_default(),
+                config.pod_name.clone().unwrap_or_default(),
                 task_id,
                 config.ctrl_shared_token.clone(),
                 config.ctrl_workload_token_path.clone(),

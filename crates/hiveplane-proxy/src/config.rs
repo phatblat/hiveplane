@@ -46,6 +46,8 @@ pub struct Config {
     pub namespace: Option<String>,
     /// Current pod name / hostname (from HOSTNAME env var when running in Kubernetes).
     pub hostname: Option<String>,
+    /// Current pod name for ctrl stream identity (from HIVEPLANE_POD_NAME, falling back to HOSTNAME).
+    pub pod_name: Option<String>,
     /// AgentTask name this proxy is serving (from HIVEPLANE_TASK_NAME env var).
     pub task_name: Option<String>,
     /// Current task attempt number (from HIVEPLANE_TASK_ATTEMPT env var, default 1).
@@ -78,6 +80,12 @@ impl Config {
         let ollama_base_url = build_ollama_base_url(&ollama_host, &ollama_port);
         let workload_token_path = lookup("HIVEPLANE_WORKLOAD_TOKEN_PATH")
             .unwrap_or_else(|| DEFAULT_WORKLOAD_TOKEN_PATH.to_string());
+        let non_blank = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let pod_name = non_blank("HIVEPLANE_POD_NAME").or_else(|| non_blank("HOSTNAME"));
 
         Self {
             port,
@@ -93,6 +101,7 @@ impl Config {
             agent_name: lookup("HIVEPLANE_AGENT_NAME"),
             namespace: lookup("HIVEPLANE_NAMESPACE"),
             hostname: lookup("HOSTNAME"),
+            pod_name,
             task_name: lookup("HIVEPLANE_TASK_NAME"),
             task_attempt: lookup("HIVEPLANE_TASK_ATTEMPT")
                 .and_then(|v| v.parse().ok())
@@ -121,6 +130,7 @@ impl Default for Config {
             agent_name: None,
             namespace: None,
             hostname: None,
+            pod_name: None,
             task_name: None,
             task_attempt: 1,
             ctrl_address: None,
@@ -180,5 +190,34 @@ mod tests {
         let config = Config::from_lookup(|_| None);
 
         assert_eq!(config.ctrl_workload_token_path, DEFAULT_WORKLOAD_TOKEN_PATH);
+    }
+
+    #[test]
+    fn from_lookup_prefers_hiveplane_pod_name_over_hostname() {
+        let config = Config::from_lookup(|key| match key {
+            "HIVEPLANE_POD_NAME" => Some("agent-pod-abc".to_string()),
+            "HOSTNAME" => Some("custom-host".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(config.pod_name.as_deref(), Some("agent-pod-abc"));
+    }
+
+    #[test]
+    fn from_lookup_falls_back_to_hostname_when_pod_name_is_blank() {
+        let config = Config::from_lookup(|key| match key {
+            "HIVEPLANE_POD_NAME" => Some("   ".to_string()),
+            "HOSTNAME" => Some("fallback-host".to_string()),
+            _ => None,
+        });
+
+        assert_eq!(config.pod_name.as_deref(), Some("fallback-host"));
+    }
+
+    #[test]
+    fn from_lookup_returns_none_when_pod_name_and_hostname_are_absent() {
+        let config = Config::from_lookup(|_| None);
+
+        assert_eq!(config.pod_name, None);
     }
 }

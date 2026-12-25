@@ -122,6 +122,18 @@ impl UsageAccumulator {
                 .map(|sample| sample.cost_microdollars)
                 .sum(),
             snapshot_timestamp_ms: now_ms,
+            oldest_token_timestamp_ms: self
+                .token_events
+                .iter()
+                .map(|sample| sample.timestamp_ms)
+                .min()
+                .unwrap_or(0),
+            oldest_cost_timestamp_ms: self
+                .cost_events
+                .iter()
+                .map(|sample| sample.timestamp_ms)
+                .min()
+                .unwrap_or(0),
         }
     }
 
@@ -560,6 +572,20 @@ mod tests {
         assert_eq!(snapshot.total_tokens_this_hour, 27);
         assert_eq!(snapshot.total_cost_microdollars_today, 1_000_000);
         assert_eq!(snapshot.snapshot_timestamp_ms, 3_605_000);
+        assert_eq!(snapshot.oldest_token_timestamp_ms, 3_605_000);
+        assert_eq!(snapshot.oldest_cost_timestamp_ms, 1_000);
+    }
+
+    #[test]
+    fn usage_accumulator_empty_snapshot_reports_zero_oldest_timestamps() {
+        let mut accumulator = UsageAccumulator::default();
+        let snapshot = accumulator.snapshot(5_000);
+
+        assert_eq!(snapshot.total_tokens_this_hour, 0);
+        assert_eq!(snapshot.total_cost_microdollars_today, 0);
+        assert_eq!(snapshot.snapshot_timestamp_ms, 5_000);
+        assert_eq!(snapshot.oldest_token_timestamp_ms, 0);
+        assert_eq!(snapshot.oldest_cost_timestamp_ms, 0);
     }
 
     #[test]
@@ -624,6 +650,8 @@ mod tests {
                 total_tokens_this_hour: 20,
                 total_cost_microdollars_today,
                 snapshot_timestamp_ms: 2_500,
+                oldest_token_timestamp_ms: 2_000,
+                oldest_cost_timestamp_ms: 2_000,
             })) if total_cost_microdollars_today == 420_000
         ));
     }
