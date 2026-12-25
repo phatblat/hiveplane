@@ -4,9 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
+use crate::agent_store::AgentKey;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetCheckpointEntry {
+    #[serde(default)]
+    pub namespace: String,
     pub agent_id: String,
     pub tokens_this_hour: u64,
     pub cost_microdollars_today: u64,
@@ -225,7 +229,7 @@ impl AgentBudget {
 }
 
 pub struct BudgetLedger {
-    inner: RwLock<HashMap<String, AgentBudget>>,
+    inner: RwLock<HashMap<AgentKey, AgentBudget>>,
 }
 
 impl BudgetLedger {
@@ -236,8 +240,8 @@ impl BudgetLedger {
     }
 
     /// Record a metering event. Returns (tokens_this_hour, cost_today_microdollars) after recording.
-    pub async fn record(&self, agent_id: &str, tokens: u64, cost_microdollars: u64) -> (u64, u64) {
-        self.record_for_pod(agent_id, "", tokens, cost_microdollars)
+    pub async fn record(&self, key: &AgentKey, tokens: u64, cost_microdollars: u64) -> (u64, u64) {
+        self.record_for_pod(key, "", tokens, cost_microdollars)
             .await
     }
 
@@ -245,15 +249,13 @@ impl BudgetLedger {
     /// Returns (tokens_this_hour, cost_today_microdollars) after recording.
     pub async fn record_for_pod(
         &self,
-        agent_id: &str,
+        key: &AgentKey,
         pod_name: &str,
         tokens: u64,
         cost_microdollars: u64,
     ) -> (u64, u64) {
         let mut g = self.inner.write().await;
-        let entry = g
-            .entry(agent_id.to_string())
-            .or_insert_with(AgentBudget::new);
+        let entry = g.entry(key.clone()).or_insert_with(AgentBudget::new);
         entry.record_for_pod(pod_name, tokens, cost_microdollars);
         (entry.tokens_this_hour(), entry.cost_today_microdollars())
     }
@@ -261,12 +263,12 @@ impl BudgetLedger {
     /// Raise an agent's totals to at least a sidecar snapshot; never lowers them.
     pub async fn ingest_snapshot(
         &self,
-        agent_id: &str,
+        key: &AgentKey,
         tokens: u64,
         cost_microdollars: u64,
     ) -> (u64, u64) {
         self.ingest_snapshot_for_pod(
-            agent_id,
+            key,
             "",
             tokens,
             cost_microdollars,
@@ -280,7 +282,7 @@ impl BudgetLedger {
     /// never lowers any pod's totals.
     pub async fn ingest_snapshot_for_pod(
         &self,
-        agent_id: &str,
+        key: &AgentKey,
         pod_name: &str,
         tokens: u64,
         cost_microdollars: u64,
@@ -288,45 +290,56 @@ impl BudgetLedger {
         cost_age: Duration,
     ) -> (u64, u64) {
         let mut g = self.inner.write().await;
-        let entry = g
-            .entry(agent_id.to_string())
-            .or_insert_with(AgentBudget::new);
+        let entry = g.entry(key.clone()).or_insert_with(AgentBudget::new);
         entry.ingest_snapshot_for_pod(pod_name, tokens, cost_microdollars, token_age, cost_age);
         (entry.tokens_this_hour(), entry.cost_today_microdollars())
     }
 
     /// Read current usage without recording new events.
-    pub async fn snapshot(&self, agent_id: &str) -> (u64, u64) {
+    pub async fn snapshot(&self, key: &AgentKey) -> (u64, u64) {
         let mut g = self.inner.write().await;
-        match g.get_mut(agent_id) {
+        match g.get_mut(key) {
             Some(b) => (b.tokens_this_hour(), b.cost_today_microdollars()),
             None => (0, 0),
         }
     }
 
-    /// Export the current aggregate totals for durable checkpointing.
+    /// Export the current aggregate totals for durable checkpointing, pruning entries whose
+    /// rolling windows have expired to zero.
     pub async fn export_checkpoint(&self) -> Vec<BudgetCheckpointEntry> {
         let mut g = self.inner.write().await;
-        let mut entries = g
-            .iter_mut()
-            .map(|(agent_id, budget)| BudgetCheckpointEntry {
-                agent_id: agent_id.clone(),
-                tokens_this_hour: budget.tokens_this_hour(),
-                cost_microdollars_today: budget.cost_today_microdollars(),
-            })
-            .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
+        let mut entries = Vec::new();
+        g.retain(|key, budget| {
+            let tokens_this_hour = budget.tokens_this_hour();
+            let cost_microdollars_today = budget.cost_today_microdollars();
+            if tokens_this_hour == 0 && cost_microdollars_today == 0 {
+                return false;
+            }
+            entries.push(BudgetCheckpointEntry {
+                namespace: key.namespace.clone(),
+                agent_id: key.agent_id.clone(),
+                tokens_this_hour,
+                cost_microdollars_today,
+            });
+            true
+        });
+        entries.sort_by(|left, right| {
+            (&left.namespace, &left.agent_id).cmp(&(&right.namespace, &right.agent_id))
+        });
         entries
     }
 
-    /// Restore aggregate totals from a durable checkpoint.
+    /// Restore aggregate totals from a durable checkpoint, skipping zero-usage entries.
     pub async fn restore_checkpoint(&self, entries: Vec<BudgetCheckpointEntry>) {
         let mut g = self.inner.write().await;
         g.clear();
         for entry in entries {
+            if entry.tokens_this_hour == 0 && entry.cost_microdollars_today == 0 {
+                continue;
+            }
             let mut budget = AgentBudget::new();
             budget.replace_checkpoint(entry.tokens_this_hour, entry.cost_microdollars_today);
-            g.insert(entry.agent_id, budget);
+            g.insert(AgentKey::new(entry.namespace, entry.agent_id), budget);
         }
     }
 
@@ -334,11 +347,11 @@ impl BudgetLedger {
     /// None limit means unlimited (i64::MAX).
     pub async fn remaining(
         &self,
-        agent_id: &str,
+        key: &AgentKey,
         max_tokens_per_hour: Option<u64>,
         max_cost_per_day_microdollars: Option<u64>,
     ) -> (i64, i64) {
-        let (used_tokens, used_cost) = self.snapshot(agent_id).await;
+        let (used_tokens, used_cost) = self.snapshot(key).await;
         let remaining_tokens = match max_tokens_per_hour {
             Some(max) => (max as i64) - (used_tokens as i64),
             None => i64::MAX,
@@ -362,12 +375,17 @@ pub fn usd_to_microdollars(cost_usd: f64) -> u64 {
 mod tests {
     use super::*;
 
+    fn key(agent_id: &str) -> AgentKey {
+        AgentKey::new("default", agent_id)
+    }
+
     #[tokio::test]
     async fn record_accumulates_tokens() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-a", 100, 10_000).await;
-        ledger.record("agent-a", 200, 20_000).await;
-        let (tokens, cost) = ledger.snapshot("agent-a").await;
+        let agent = key("agent-a");
+        ledger.record(&agent, 100, 10_000).await;
+        ledger.record(&agent, 200, 20_000).await;
+        let (tokens, cost) = ledger.snapshot(&agent).await;
         assert_eq!(tokens, 300);
         assert_eq!(cost, 30_000);
     }
@@ -375,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_returns_zero_for_unknown_agent() {
         let ledger = BudgetLedger::new();
-        let (tokens, cost) = ledger.snapshot("nobody").await;
+        let (tokens, cost) = ledger.snapshot(&key("nobody")).await;
         assert_eq!(tokens, 0);
         assert_eq!(cost, 0);
     }
@@ -383,43 +401,47 @@ mod tests {
     #[tokio::test]
     async fn remaining_respects_token_limit() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-b", 800, 0).await;
-        let (rem_tokens, _) = ledger.remaining("agent-b", Some(1000), None).await;
+        let agent = key("agent-b");
+        ledger.record(&agent, 800, 0).await;
+        let (rem_tokens, _) = ledger.remaining(&agent, Some(1000), None).await;
         assert_eq!(rem_tokens, 200);
     }
 
     #[tokio::test]
     async fn snapshot_never_lowers_recorded_usage() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-snapshot", 100, 5_000).await;
+        let agent = key("agent-snapshot");
+        ledger.record(&agent, 100, 5_000).await;
 
-        ledger.ingest_snapshot("agent-snapshot", 0, 0).await;
+        ledger.ingest_snapshot(&agent, 0, 0).await;
 
-        assert_eq!(ledger.snapshot("agent-snapshot").await, (100, 5_000));
+        assert_eq!(ledger.snapshot(&agent).await, (100, 5_000));
     }
 
     #[tokio::test]
     async fn snapshot_raises_usage_to_the_snapshot() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-snapshot", 100, 5_000).await;
+        let agent = key("agent-snapshot");
+        ledger.record(&agent, 100, 5_000).await;
 
-        ledger.ingest_snapshot("agent-snapshot", 150, 7_000).await;
+        ledger.ingest_snapshot(&agent, 150, 7_000).await;
 
-        assert_eq!(ledger.snapshot("agent-snapshot").await, (150, 7_000));
+        assert_eq!(ledger.snapshot(&agent).await, (150, 7_000));
     }
 
     #[tokio::test]
     async fn remaining_negative_when_exceeded() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-c", 1500, 0).await;
-        let (rem_tokens, _) = ledger.remaining("agent-c", Some(1000), None).await;
+        let agent = key("agent-c");
+        ledger.record(&agent, 1500, 0).await;
+        let (rem_tokens, _) = ledger.remaining(&agent, Some(1000), None).await;
         assert_eq!(rem_tokens, -500);
     }
 
     #[tokio::test]
     async fn remaining_unlimited_returns_max() {
         let ledger = BudgetLedger::new();
-        let (rem_tokens, rem_cost) = ledger.remaining("agent-d", None, None).await;
+        let (rem_tokens, rem_cost) = ledger.remaining(&key("agent-d"), None, None).await;
         assert_eq!(rem_tokens, i64::MAX);
         assert_eq!(rem_cost, i64::MAX);
     }
@@ -427,33 +449,67 @@ mod tests {
     #[tokio::test]
     async fn record_accumulates_sub_cent_costs_exactly() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-e", 0, 333).await;
-        ledger.record("agent-e", 0, 333).await;
-        ledger.record("agent-e", 0, 334).await;
+        let agent = key("agent-e");
+        ledger.record(&agent, 0, 333).await;
+        ledger.record(&agent, 0, 333).await;
+        ledger.record(&agent, 0, 334).await;
 
-        let (_, cost) = ledger.snapshot("agent-e").await;
+        let (_, cost) = ledger.snapshot(&agent).await;
         assert_eq!(cost, 1_000);
+    }
+
+    #[tokio::test]
+    async fn same_agent_name_in_different_namespaces_keeps_isolated_budgets() {
+        let ledger = BudgetLedger::new();
+        let ns_a = AgentKey::new("ns-a", "agent-a");
+        let ns_b = AgentKey::new("ns-b", "agent-a");
+
+        ledger.record(&ns_a, 300, 15_000).await;
+        ledger.record(&ns_b, 900, 45_000).await;
+
+        assert_eq!(ledger.snapshot(&ns_a).await, (300, 15_000));
+        assert_eq!(ledger.snapshot(&ns_b).await, (900, 45_000));
+        assert_eq!(
+            ledger.remaining(&ns_a, Some(1_000), Some(50_000)).await,
+            (700, 35_000)
+        );
+        assert_eq!(
+            ledger.remaining(&ns_b, Some(1_000), Some(50_000)).await,
+            (100, 5_000)
+        );
     }
 
     #[tokio::test]
     async fn checkpoint_round_trip_restores_aggregate_totals() {
         let ledger = BudgetLedger::new();
-        ledger.record("agent-b", 200, 75_000).await;
-        ledger.record("agent-a", 100, 25_000).await;
+        let ns_b_agent = AgentKey::new("ns-b", "agent-a");
+        let ns_a_agent_b = AgentKey::new("ns-a", "agent-b");
+        let ns_a_agent_a = AgentKey::new("ns-a", "agent-a");
+        ledger.record(&ns_b_agent, 300, 95_000).await;
+        ledger.record(&ns_a_agent_b, 200, 75_000).await;
+        ledger.record(&ns_a_agent_a, 100, 25_000).await;
 
         let checkpoint = ledger.export_checkpoint().await;
         assert_eq!(
             checkpoint,
             vec![
                 BudgetCheckpointEntry {
+                    namespace: "ns-a".to_string(),
                     agent_id: "agent-a".to_string(),
                     tokens_this_hour: 100,
                     cost_microdollars_today: 25_000,
                 },
                 BudgetCheckpointEntry {
+                    namespace: "ns-a".to_string(),
                     agent_id: "agent-b".to_string(),
                     tokens_this_hour: 200,
                     cost_microdollars_today: 75_000,
+                },
+                BudgetCheckpointEntry {
+                    namespace: "ns-b".to_string(),
+                    agent_id: "agent-a".to_string(),
+                    tokens_this_hour: 300,
+                    cost_microdollars_today: 95_000,
                 },
             ]
         );
@@ -461,82 +517,74 @@ mod tests {
         let restored = BudgetLedger::new();
         restored.restore_checkpoint(checkpoint).await;
 
-        assert_eq!(restored.snapshot("agent-a").await, (100, 25_000));
-        assert_eq!(restored.snapshot("agent-b").await, (200, 75_000));
+        assert_eq!(restored.snapshot(&ns_a_agent_a).await, (100, 25_000));
+        assert_eq!(restored.snapshot(&ns_a_agent_b).await, (200, 75_000));
+        assert_eq!(restored.snapshot(&ns_b_agent).await, (300, 95_000));
+    }
+
+    #[tokio::test]
+    async fn legacy_checkpoint_entry_without_namespace_deserializes_cleanly() {
+        let entry: BudgetCheckpointEntry = serde_json::from_str(
+            r#"{"agentId":"agent-legacy","tokensThisHour":123,"costMicrodollarsToday":456}"#,
+        )
+        .expect("legacy entry should deserialize");
+        assert_eq!(entry.namespace, "");
+        assert_eq!(entry.agent_id, "agent-legacy");
+
+        let ledger = BudgetLedger::new();
+        ledger.restore_checkpoint(vec![entry]).await;
+        assert_eq!(
+            ledger.snapshot(&AgentKey::new("", "agent-legacy")).await,
+            (123, 456)
+        );
+        assert_eq!(
+            ledger
+                .snapshot(&AgentKey::new("default", "agent-legacy"))
+                .await,
+            (0, 0)
+        );
     }
 
     #[tokio::test]
     async fn multi_replica_snapshots_sum_across_pods() {
         let ledger = BudgetLedger::new();
+        let agent = key("agent-multi");
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-multi",
-                "pod-a",
-                100,
-                5_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-a", 100, 5_000, Duration::ZERO, Duration::ZERO)
             .await;
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-multi",
-                "pod-b",
-                100,
-                7_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-b", 100, 7_000, Duration::ZERO, Duration::ZERO)
             .await;
 
-        assert_eq!(ledger.snapshot("agent-multi").await, (200, 12_000));
+        assert_eq!(ledger.snapshot(&agent).await, (200, 12_000));
     }
 
     #[tokio::test]
     async fn restarted_replica_zero_snapshot_preserves_other_pod_usage() {
         let ledger = BudgetLedger::new();
+        let agent = key("agent-multi");
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-multi",
-                "pod-b",
-                100,
-                5_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-b", 100, 5_000, Duration::ZERO, Duration::ZERO)
             .await;
         ledger
-            .ingest_snapshot_for_pod("agent-multi", "pod-a", 0, 0, Duration::ZERO, Duration::ZERO)
+            .ingest_snapshot_for_pod(&agent, "pod-a", 0, 0, Duration::ZERO, Duration::ZERO)
             .await;
 
-        assert_eq!(ledger.snapshot("agent-multi").await, (100, 5_000));
+        assert_eq!(ledger.snapshot(&agent).await, (100, 5_000));
     }
 
     #[tokio::test]
     async fn same_replica_reconnecting_twice_does_not_double_count() {
         let ledger = BudgetLedger::new();
+        let agent = key("agent-multi");
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-multi",
-                "pod-a",
-                100,
-                5_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-a", 100, 5_000, Duration::ZERO, Duration::ZERO)
             .await;
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-multi",
-                "pod-a",
-                100,
-                5_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-a", 100, 5_000, Duration::ZERO, Duration::ZERO)
             .await;
 
-        assert_eq!(ledger.snapshot("agent-multi").await, (100, 5_000));
+        assert_eq!(ledger.snapshot(&agent).await, (100, 5_000));
     }
 
     #[test]
@@ -559,8 +607,10 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_restore_plus_reconnecting_replicas_does_not_double_count() {
         let ledger = BudgetLedger::new();
+        let agent = key("agent-cp");
         ledger
             .restore_checkpoint(vec![BudgetCheckpointEntry {
+                namespace: "default".to_string(),
                 agent_id: "agent-cp".to_string(),
                 tokens_this_hour: 200,
                 cost_microdollars_today: 12_000,
@@ -569,41 +619,54 @@ mod tests {
 
         // Pod A reconnects with its 100 tokens + 30 spent while ctrl was restarting.
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-cp",
-                "pod-a",
-                130,
-                6_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-a", 130, 6_000, Duration::ZERO, Duration::ZERO)
             .await;
-        assert_eq!(ledger.snapshot("agent-cp").await, (200, 12_000));
+        assert_eq!(ledger.snapshot(&agent).await, (200, 12_000));
 
         // Pod B reconnects with its 100 tokens; total reflects the 30 new tokens without doubling.
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-cp",
-                "pod-b",
-                100,
-                7_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-b", 100, 7_000, Duration::ZERO, Duration::ZERO)
             .await;
-        assert_eq!(ledger.snapshot("agent-cp").await, (230, 13_000));
+        assert_eq!(ledger.snapshot(&agent).await, (230, 13_000));
 
         // Re-sending the same snapshot is idempotent.
         ledger
-            .ingest_snapshot_for_pod(
-                "agent-cp",
-                "pod-a",
-                130,
-                6_000,
-                Duration::ZERO,
-                Duration::ZERO,
-            )
+            .ingest_snapshot_for_pod(&agent, "pod-a", 130, 6_000, Duration::ZERO, Duration::ZERO)
             .await;
-        assert_eq!(ledger.snapshot("agent-cp").await, (230, 13_000));
+        assert_eq!(ledger.snapshot(&agent).await, (230, 13_000));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_prunes_zero_usage_entries_on_export_and_restore() {
+        let ledger = BudgetLedger::new();
+        ledger
+            .restore_checkpoint(vec![
+                BudgetCheckpointEntry {
+                    namespace: String::new(),
+                    agent_id: "legacy-expired".to_string(),
+                    tokens_this_hour: 0,
+                    cost_microdollars_today: 0,
+                },
+                BudgetCheckpointEntry {
+                    namespace: "team-a".to_string(),
+                    agent_id: "active".to_string(),
+                    tokens_this_hour: 50,
+                    cost_microdollars_today: 0,
+                },
+            ])
+            .await;
+        // Recording a zero-usage event creates no durable entry on export.
+        ledger.record(&AgentKey::new("team-b", "idle"), 0, 0).await;
+
+        let exported = ledger.export_checkpoint().await;
+        assert_eq!(
+            exported,
+            vec![BudgetCheckpointEntry {
+                namespace: "team-a".to_string(),
+                agent_id: "active".to_string(),
+                tokens_this_hour: 50,
+                cost_microdollars_today: 0,
+            }]
+        );
     }
 }

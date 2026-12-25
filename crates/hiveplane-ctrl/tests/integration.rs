@@ -1,5 +1,7 @@
+use hiveplane_ctrl::AgentKey;
 use hiveplane_grpc::agent_stream_v1::{
-    Handshake, SidecarMessage, agent_stream_service_client::AgentStreamServiceClient,
+    Handshake, MeteringEvent, SidecarMessage,
+    agent_stream_service_client::AgentStreamServiceClient, ctrl_message::Payload as CtrlPayload,
     sidecar_message::Payload as SP,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -57,7 +59,7 @@ async fn ctrl_http_rejects_missing_shared_token_when_configured() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-z/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-z/config"))
         .json(&serde_json::json!({
             "budget": {"max_tokens_per_hour": 5000},
             "fail_mode": "open"
@@ -75,7 +77,7 @@ async fn ctrl_http_rejects_missing_shared_token_before_parsing_body() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-z/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-z/config"))
         .header("content-type", "application/json")
         .body("{")
         .send()
@@ -91,7 +93,7 @@ async fn ctrl_http_rejects_wrong_shared_token_when_configured() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-z/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-z/config"))
         .bearer_auth("wrong-token")
         .json(&serde_json::json!({
             "budget": {"max_tokens_per_hour": 5000},
@@ -110,7 +112,7 @@ async fn ctrl_http_accepts_matching_shared_token_when_configured() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-z/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-z/config"))
         .bearer_auth("secret-token")
         .json(&serde_json::json!({
             "budget": {"max_tokens_per_hour": 5000},
@@ -123,7 +125,7 @@ async fn ctrl_http_accepts_matching_shared_token_when_configured() {
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     assert_eq!(
         store
-            .get("agent-z")
+            .get(&AgentKey::new("default", "agent-z"))
             .await
             .expect("config should be stored")
             .max_tokens_per_hour,
@@ -180,7 +182,7 @@ async fn ctrl_grpc_accepts_matching_shared_token_when_configured() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-z/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-z/config"))
         .bearer_auth("secret-token")
         .json(&serde_json::json!({
             "budget": {"max_tokens_per_hour": 5000},
@@ -242,7 +244,7 @@ async fn ctrl_grpc_rejects_duplicate_active_agent_stream() {
 
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-a/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-a/config"))
         .json(&serde_json::json!({
             "budget": {"max_tokens_per_hour": 5000},
             "fail_mode": "open"
@@ -319,7 +321,7 @@ async fn operator_push_then_stream_receives_enforcement_state() {
     // 1. Operator pushes config via HTTP
     let client = reqwest::Client::new();
     let resp = client
-        .post(format!("{http_url}/internal/agents/agent-z/config"))
+        .post(format!("{http_url}/internal/agents/default/agent-z/config"))
         .bearer_auth("secret-token")
         .json(&serde_json::json!({
             "budget": {"max_tokens_per_hour": 5000},
@@ -412,7 +414,7 @@ async fn proxy_stream_connects_to_ctrls_grpc_url() {
     let (grpc_url, _http_url, store, _ledger) = spawn_ctrl().await;
     store
         .upsert(
-            "agent-a",
+            &AgentKey::new("ns", "agent-a"),
             hiveplane_ctrl::agent_store::AgentConfig {
                 allowed_models: vec!["gpt-4o".into()],
                 ..Default::default()
@@ -464,4 +466,163 @@ async fn closed_proxy_stays_closed_when_ctrl_has_no_config_for_the_agent() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(rx.borrow().fail_mode, "closed");
+}
+
+#[tokio::test]
+async fn same_named_agents_in_different_namespaces_stay_isolated_end_to_end() {
+    let (grpc_url, http_url, _store, _ledger) = spawn_ctrl().await;
+    let http = reqwest::Client::new();
+
+    for (namespace, max_tokens, model) in [
+        ("tenant-a", 1_000_u64, "gpt-4o"),
+        ("tenant-b", 5_000_u64, "claude-sonnet-4"),
+    ] {
+        let resp = http
+            .post(format!(
+                "{http_url}/internal/agents/{namespace}/agent-shared/config"
+            ))
+            .json(&serde_json::json!({
+                "budget": {"max_tokens_per_hour": max_tokens},
+                "allowed_models": [model],
+                "fail_mode": "open"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    let channel = tonic::transport::Channel::from_shared(grpc_url)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client_a = AgentStreamServiceClient::new(channel.clone());
+    let mut client_b = AgentStreamServiceClient::new(channel);
+
+    let (tx_a, rx_a) = tokio::sync::mpsc::channel(8);
+    let (tx_b, rx_b) = tokio::sync::mpsc::channel(8);
+    tx_a.send(SidecarMessage {
+        payload: Some(SP::Handshake(Handshake {
+            agent_id: "agent-shared".into(),
+            namespace: "tenant-a".into(),
+            task_id: String::new(),
+            pod_name: "pod-1".into(),
+        })),
+    })
+    .await
+    .unwrap();
+    tx_b.send(SidecarMessage {
+        payload: Some(SP::Handshake(Handshake {
+            agent_id: "agent-shared".into(),
+            namespace: "tenant-b".into(),
+            task_id: String::new(),
+            pod_name: "pod-1".into(),
+        })),
+    })
+    .await
+    .unwrap();
+
+    let mut stream_a = client_a
+        .stream(ReceiverStream::new(rx_a))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut stream_b = client_b
+        .stream(ReceiverStream::new(rx_b))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let initial_a = match stream_a.message().await.unwrap().unwrap().payload.unwrap() {
+        CtrlPayload::State(s) => s,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let initial_b = match stream_b.message().await.unwrap().unwrap().payload.unwrap() {
+        CtrlPayload::State(s) => s,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(initial_a.allowed_models, vec!["gpt-4o".to_string()]);
+    assert_eq!(initial_a.budget_remaining_tokens, 1_000);
+    assert_eq!(
+        initial_b.allowed_models,
+        vec!["claude-sonnet-4".to_string()]
+    );
+    assert_eq!(initial_b.budget_remaining_tokens, 5_000);
+
+    tx_a.send(SidecarMessage {
+        payload: Some(SP::Metering(MeteringEvent {
+            model: "gpt-4o".into(),
+            prompt_tokens: 450,
+            output_tokens: 150,
+            cost_microdollars: 12_500,
+            timestamp_ms: 1,
+        })),
+    })
+    .await
+    .unwrap();
+
+    let updated_a = match stream_a.message().await.unwrap().unwrap().payload.unwrap() {
+        CtrlPayload::State(s) => s,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(updated_a.budget_remaining_tokens, 400);
+
+    let usage_a: serde_json::Value = http
+        .get(format!(
+            "{http_url}/internal/agents/tenant-a/agent-shared/usage"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        usage_a,
+        serde_json::json!({
+            "tokensThisHour": 600,
+            "costMicrodollarsToday": 12_500,
+        })
+    );
+
+    let usage_b: serde_json::Value = http
+        .get(format!(
+            "{http_url}/internal/agents/tenant-b/agent-shared/usage"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        usage_b,
+        serde_json::json!({
+            "tokensThisHour": 0,
+            "costMicrodollarsToday": 0,
+        })
+    );
+
+    // Send a metering event on tenant-b and verify it only deducts from tenant-b's budget.
+    tx_b.send(SidecarMessage {
+        payload: Some(SP::Metering(MeteringEvent {
+            model: "claude-sonnet-4".into(),
+            prompt_tokens: 100,
+            output_tokens: 0,
+            cost_microdollars: 2_000,
+            timestamp_ms: 2,
+        })),
+    })
+    .await
+    .unwrap();
+
+    let updated_b = match stream_b.message().await.unwrap().unwrap().payload.unwrap() {
+        CtrlPayload::State(s) => s,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(updated_b.budget_remaining_tokens, 4_900);
+
+    drop(tx_a);
+    drop(tx_b);
 }

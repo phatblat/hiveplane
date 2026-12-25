@@ -48,32 +48,42 @@ impl CtrlClient {
 
     pub async fn push_agent_config(
         &self,
+        namespace: &str,
         agent_id: &str,
         payload: AgentConfigPayload,
     ) -> anyhow::Result<()> {
         let resp = self
-            .build_agent_config_request(agent_id, payload)?
+            .build_agent_config_request(namespace, agent_id, payload)?
             .send()
             .await?;
         if resp.status().is_success() {
-            tracing::debug!(agent_id, "ctrl_client: config pushed");
+            tracing::debug!(namespace, agent_id, "ctrl_client: config pushed");
             Ok(())
         } else {
             anyhow::bail!(
-                "ctrl_client: push failed for {}: status {}",
+                "ctrl_client: push failed for {}/{}: status {}",
+                namespace,
                 agent_id,
                 resp.status()
             )
         }
     }
 
-    pub async fn get_agent_usage(&self, agent_id: &str) -> anyhow::Result<AgentUsage> {
-        let resp = self.build_agent_usage_request(agent_id)?.send().await?;
+    pub async fn get_agent_usage(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<AgentUsage> {
+        let resp = self
+            .build_agent_usage_request(namespace, agent_id)?
+            .send()
+            .await?;
         if resp.status().is_success() {
             Ok(resp.json().await?)
         } else {
             anyhow::bail!(
-                "ctrl_client: usage read failed for {}: status {}",
+                "ctrl_client: usage read failed for {}/{}: status {}",
+                namespace,
                 agent_id,
                 resp.status()
             )
@@ -82,11 +92,12 @@ impl CtrlClient {
 
     fn build_agent_config_request(
         &self,
+        namespace: &str,
         agent_id: &str,
         payload: AgentConfigPayload,
-    ) -> reqwest::Result<reqwest::RequestBuilder> {
-        let url = format!("{}/internal/agents/{}/config", self.base_url, agent_id);
-        let mut request = self.http.post(&url).json(&payload);
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let url = self.build_agent_url(namespace, agent_id, "config")?;
+        let mut request = self.http.post(url).json(&payload);
         if let Some(token) = self.shared_token() {
             request = request.bearer_auth(token);
         }
@@ -95,15 +106,46 @@ impl CtrlClient {
 
     fn build_agent_usage_request(
         &self,
+        namespace: &str,
         agent_id: &str,
-    ) -> reqwest::Result<reqwest::RequestBuilder> {
-        let url = format!("{}/internal/agents/{}/usage", self.base_url, agent_id);
-        let mut request = self.http.get(&url);
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let url = self.build_agent_url(namespace, agent_id, "usage")?;
+        let mut request = self.http.get(url);
         if let Some(token) = self.shared_token() {
             request = request.bearer_auth(token);
         }
         Ok(request)
     }
+
+    fn build_agent_url(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+        leaf: &str,
+    ) -> anyhow::Result<reqwest::Url> {
+        validate_path_segment("namespace", namespace)?;
+        validate_path_segment("agent_id", agent_id)?;
+        let mut url = reqwest::Url::parse(&self.base_url)
+            .map_err(|err| anyhow::anyhow!("ctrl_client: invalid base_url: {err}"))?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("ctrl_client: base_url cannot be a base"))?
+            .pop_if_empty()
+            .extend(["internal", "agents", namespace, agent_id, leaf]);
+        Ok(url)
+    }
+}
+
+fn validate_path_segment(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
+    {
+        anyhow::bail!("ctrl_client: invalid {label}: {value:?}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -150,11 +192,16 @@ mod tests {
         );
 
         let request = client
-            .build_agent_config_request("agent-a", empty_payload())
+            .build_agent_config_request("team-a", "agent-a", empty_payload())
             .expect("request builder should build")
             .build()
             .expect("request should build");
 
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(
+            request.url().as_str(),
+            "http://hiveplane-ctrl:8080/internal/agents/team-a/agent-a/config"
+        );
         assert_eq!(
             request
                 .headers()
@@ -169,7 +216,7 @@ mod tests {
         let client = CtrlClient::new("http://hiveplane-ctrl:8080".to_string());
 
         let request = client
-            .build_agent_config_request("agent-a", empty_payload())
+            .build_agent_config_request("team-a", "agent-a", empty_payload())
             .expect("request builder should build")
             .build()
             .expect("request should build");
@@ -185,7 +232,7 @@ mod tests {
         );
 
         let request = client
-            .build_agent_usage_request("agent-a")
+            .build_agent_usage_request("team-a", "agent-a")
             .expect("request builder should build")
             .build()
             .expect("request should build");
@@ -193,7 +240,7 @@ mod tests {
         assert_eq!(request.method(), reqwest::Method::GET);
         assert_eq!(
             request.url().as_str(),
-            "http://hiveplane-ctrl:8080/internal/agents/agent-a/usage"
+            "http://hiveplane-ctrl:8080/internal/agents/team-a/agent-a/usage"
         );
         assert_eq!(
             request
@@ -209,12 +256,55 @@ mod tests {
         let client = CtrlClient::new("http://hiveplane-ctrl:8080".to_string());
 
         let request = client
-            .build_agent_usage_request("agent-a")
+            .build_agent_usage_request("team-a", "agent-a")
             .expect("request builder should build")
             .build()
             .expect("request should build");
 
         assert!(!request.headers().contains_key(AUTHORIZATION));
+    }
+
+    #[test]
+    fn request_builders_reject_blank_or_slash_containing_segments() {
+        let client = CtrlClient::new("http://hiveplane-ctrl:8080".to_string());
+
+        for (namespace, agent_id) in [
+            ("", "agent-a"),
+            ("   ", "agent-a"),
+            (" team-a", "agent-a"),
+            ("ns/a", "agent-a"),
+            ("ns\\a", "agent-a"),
+            ("ns?x=1", "agent-a"),
+            ("ns#frag", "agent-a"),
+            ("ns%2Fa", "agent-a"),
+            (".", "agent-a"),
+            ("..", "agent-a"),
+            ("ns\n", "agent-a"),
+            ("default", ""),
+            ("default", "   "),
+            ("default", "agent-a "),
+            ("default", "agent/a"),
+            ("default", "agent\\a"),
+            ("default", "agent?x=1"),
+            ("default", "agent#frag"),
+            ("default", "agent%20a"),
+            ("default", "."),
+            ("default", ".."),
+            ("default", "agent\ta"),
+        ] {
+            assert!(
+                client
+                    .build_agent_config_request(namespace, agent_id, empty_payload())
+                    .is_err(),
+                "config request should reject ({namespace:?}, {agent_id:?})"
+            );
+            assert!(
+                client
+                    .build_agent_usage_request(namespace, agent_id)
+                    .is_err(),
+                "usage request should reject ({namespace:?}, {agent_id:?})"
+            );
+        }
     }
 
     fn empty_payload() -> AgentConfigPayload {

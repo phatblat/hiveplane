@@ -96,6 +96,7 @@ mod tests {
     fn checkpoint_document_serializes_camel_case_shape() {
         let document = BudgetCheckpointDocument {
             entries: vec![BudgetCheckpointEntry {
+                namespace: "default".to_string(),
                 agent_id: "agent-a".to_string(),
                 tokens_this_hour: 42,
                 cost_microdollars_today: 123,
@@ -106,11 +107,34 @@ mod tests {
             serde_json::to_value(document).unwrap(),
             serde_json::json!({
                 "entries": [{
+                    "namespace": "default",
                     "agentId": "agent-a",
                     "tokensThisHour": 42,
                     "costMicrodollarsToday": 123
                 }]
             })
+        );
+    }
+
+    #[test]
+    fn checkpoint_document_deserializes_legacy_entries_without_namespace() {
+        let document: BudgetCheckpointDocument = serde_json::from_value(serde_json::json!({
+            "entries": [{
+                "agentId": "agent-a",
+                "tokensThisHour": 42,
+                "costMicrodollarsToday": 123
+            }]
+        }))
+        .expect("legacy document should deserialize");
+
+        assert_eq!(
+            document.entries,
+            vec![BudgetCheckpointEntry {
+                namespace: String::new(),
+                agent_id: "agent-a".to_string(),
+                tokens_this_hour: 42,
+                cost_microdollars_today: 123,
+            }]
         );
     }
 }

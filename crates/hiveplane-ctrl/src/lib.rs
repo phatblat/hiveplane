@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 
 use hiveplane_grpc::agent_stream_v1::agent_stream_service_server::AgentStreamServiceServer;
 
+pub use agent_store::AgentKey;
 use agent_store::AgentStore;
 use auth::SharedToken;
 use budget::BudgetLedger;
