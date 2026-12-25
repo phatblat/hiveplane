@@ -35,3 +35,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/).
 - A restarted proxy no longer resets an Agent's usage, and every replica of an Agent is metered, not only the first.
 - An Agent refused for a spent budget resumes when the window moves, without the proxy reconnecting.
 - Model parsing and the cost-budget pricing gate can no longer be bypassed via `model`/`modelId` cross-field shadowing on `/omp`, duplicate or malformed JSON keys on non-empty bodies, non-empty requests without a model under `maxCostPerDay`, or non-`GET` empty requests on `/omp` (`2026-12-24-close-model-parsing-and-pricing-gate-bypasses`).
+- Gemini path model extraction now matches only a single exact `models` segment and rejects `%` (blocking double-encoded traversal/delimiter sequences), repeated `models` segments, and empty model segments with 400 (`2026-12-24-tighten-gemini-path-model-extraction`).
