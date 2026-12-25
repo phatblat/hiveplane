@@ -3,14 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use serde::Deserialize;
+pub use hiveplane_core::pricing::ModelPrice;
 
-/// Per-model pricing: cost per 1 million tokens.
-#[derive(Clone, Deserialize)]
-pub struct ModelPrice {
-    pub input_per_million: f64,
-    pub output_per_million: f64,
-}
+use crate::provider::Provider;
 
 /// Static map of model name -> pricing.
 #[derive(Clone)]
@@ -40,8 +35,9 @@ impl PriceTable {
     }
 
     /// The embedded table with every entry of `raw` (a JSON price map) added or replaced.
-    pub fn with_overrides(raw: &str) -> Result<Self, serde_json::Error> {
-        let overrides: HashMap<String, ModelPrice> = serde_json::from_str(raw)?;
+    pub fn with_overrides(raw: &str) -> anyhow::Result<Self> {
+        let overrides =
+            hiveplane_core::pricing::parse_price_map(raw).map_err(anyhow::Error::msg)?;
         let mut prices = embedded_prices();
         prices.extend(overrides);
         Ok(Self::from_prices(prices))
@@ -63,10 +59,35 @@ impl PriceTable {
     /// Returns 0.0 for a model with no price.
     pub fn cost_usd(&self, model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
         match self.prices.get(model) {
-            Some(price) => {
-                (input_tokens as f64 / 1_000_000.0) * price.input_per_million
-                    + (output_tokens as f64 / 1_000_000.0) * price.output_per_million
+            Some(price) => price_cost_usd(price, input_tokens, output_tokens),
+            None => {
+                self.warn_missing_model_once(model);
+                0.0
             }
+        }
+    }
+
+    /// Calculate the cost in USD for a provider route.
+    ///
+    /// Always checks the exact `model` key first. On `Provider::OmpGateway`, where
+    /// `modelId` carries a `provider/` prefix (e.g. `anthropic/claude-sonnet-4-6`),
+    /// falls back to the bare suffix after the first `/` if the exact key is absent.
+    pub fn cost_usd_for_provider(
+        &self,
+        provider: &Provider,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> f64 {
+        let price = self.prices.get(model).or_else(|| {
+            (*provider == Provider::OmpGateway)
+                .then(|| model.split_once('/').map(|(_, bare)| bare))
+                .flatten()
+                .filter(|bare| !bare.is_empty())
+                .and_then(|bare| self.prices.get(bare))
+        });
+        match price {
+            Some(price) => price_cost_usd(price, input_tokens, output_tokens),
             None => {
                 self.warn_missing_model_once(model);
                 0.0
@@ -98,8 +119,14 @@ impl PriceTable {
     }
 }
 
+fn price_cost_usd(price: &ModelPrice, input_tokens: u64, output_tokens: u64) -> f64 {
+    (input_tokens as f64 / 1_000_000.0) * price.input_per_million
+        + (output_tokens as f64 / 1_000_000.0) * price.output_per_million
+}
+
 fn embedded_prices() -> HashMap<String, ModelPrice> {
-    serde_json::from_str(EMBEDDED_PRICING_ASSET).expect("pricing/models.json is a valid price map")
+    hiveplane_core::pricing::parse_price_map(EMBEDDED_PRICING_ASSET)
+        .expect("pricing/models.json is a valid price map")
 }
 
 #[cfg(test)]
@@ -122,5 +149,68 @@ mod tests {
     fn invalid_override_is_an_error() {
         assert!(PriceTable::with_overrides("not json").is_err());
         assert!(PriceTable::with_overrides(r#"{"m":{"input_per_million":1.0}}"#).is_err());
+        assert!(
+            PriceTable::with_overrides(
+                r#"{"m":{"input_per_million":-1.0,"output_per_million":1.0}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            PriceTable::with_overrides(
+                r#"{"   ":{"input_per_million":1.0,"output_per_million":1.0}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn omp_provider_strips_prefix_when_exact_key_is_absent() {
+        let table = PriceTable::embedded();
+        assert!(
+            !table.has_model("anthropic/claude-sonnet-4-6"),
+            "has_model must remain exact-key only"
+        );
+        let expected = table.cost_usd("claude-sonnet-4-6", 1_000_000, 1_000_000);
+        assert_eq!(expected, 18.0);
+        assert_eq!(
+            table.cost_usd_for_provider(
+                &Provider::OmpGateway,
+                "anthropic/claude-sonnet-4-6",
+                1_000_000,
+                1_000_000,
+            ),
+            expected
+        );
+        assert_eq!(
+            table.cost_usd_for_provider(
+                &Provider::Anthropic,
+                "anthropic/claude-sonnet-4-6",
+                1_000_000,
+                1_000_000,
+            ),
+            0.0,
+            "non-omp providers must not strip prefixes"
+        );
+        assert_eq!(
+            table.cost_usd_for_provider(&Provider::OmpGateway, "anthropic/", 1_000_000, 0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn omp_provider_prefers_exact_key_over_bare_fallback() {
+        let table = PriceTable::with_overrides(
+            r#"{"anthropic/claude-sonnet-4-6":{"input_per_million":99.0,"output_per_million":1.0}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            table.cost_usd_for_provider(
+                &Provider::OmpGateway,
+                "anthropic/claude-sonnet-4-6",
+                1_000_000,
+                1_000_000,
+            ),
+            100.0
+        );
     }
 }

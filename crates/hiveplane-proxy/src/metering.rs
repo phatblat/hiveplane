@@ -217,6 +217,69 @@ mod tests {
         assert_eq!(usage.reported_cost_usd, Some(0.0123));
         let body = br#"{"message":{"usage":{"input":1,"output":1}}}"#;
         assert_eq!(extract_pi_usage(body).unwrap().reported_cost_usd, None);
+        let empty_cost = br#"{"message":{"usage":{"input":1,"output":1,"cost":{}}}}"#;
+        assert_eq!(
+            extract_pi_usage(empty_cost).unwrap().reported_cost_usd,
+            None
+        );
+    }
+
+    #[test]
+    fn test_usage_record_falls_back_for_missing_zero_or_invalid_omp_cost() {
+        let table = PriceTable::embedded();
+        // claude-sonnet-4-6: input=$3/1M, output=$15/1M -> 100k in + 20k out = $0.30 + $0.30 = $0.60
+        let expected = 0.6;
+
+        for reported_cost_usd in [
+            None,
+            Some(0.0),
+            Some(-0.5),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let record = usage_record(
+                &Provider::OmpGateway,
+                "anthropic/claude-sonnet-4-6",
+                TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 20_000,
+                    reported_cost_usd,
+                },
+                &table,
+            );
+            assert!(
+                (record.cost_usd - expected).abs() < 1e-10,
+                "expected fallback {expected} for reported_cost_usd={reported_cost_usd:?}, got {}",
+                record.cost_usd
+            );
+        }
+
+        // Positive finite reported cost wins over the price table.
+        let reported = usage_record(
+            &Provider::OmpGateway,
+            "anthropic/claude-sonnet-4-6",
+            TokenUsage {
+                input_tokens: 100_000,
+                output_tokens: 20_000,
+                reported_cost_usd: Some(0.42),
+            },
+            &table,
+        );
+        assert_eq!(reported.cost_usd, 0.42);
+
+        // Zero reported cost with zero tokens stays $0.00.
+        let zero_tokens = usage_record(
+            &Provider::OmpGateway,
+            "anthropic/claude-sonnet-4-6",
+            TokenUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                reported_cost_usd: Some(0.0),
+            },
+            &table,
+        );
+        assert_eq!(zero_tokens.cost_usd, 0.0);
     }
 
     #[test]

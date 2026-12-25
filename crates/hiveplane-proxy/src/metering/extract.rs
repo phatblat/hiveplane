@@ -80,7 +80,7 @@ struct PiMessage {
 #[derive(serde::Deserialize)]
 struct PiCost {
     #[serde(default)]
-    total: f64,
+    total: Option<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -101,7 +101,7 @@ impl PiUsage {
         TokenUsage {
             input_tokens: self.input + self.cache_read + self.cache_write,
             output_tokens: self.output,
-            reported_cost_usd: self.cost.as_ref().map(|cost| cost.total),
+            reported_cost_usd: self.cost.as_ref().and_then(|cost| cost.total),
         }
     }
 }
@@ -273,16 +273,29 @@ pub fn extract_usage_non_streaming(
     Some(usage_record(provider, model, usage, price_table))
 }
 
-/// Build a `UsageRecord`. The cost the upstream reported wins over the price table.
+/// Build a `UsageRecord`. The cost the upstream reported wins over the price table
+/// when it is finite, non-negative, and either positive or paired with zero tokens.
 pub fn usage_record(
     provider: &Provider,
     model: &str,
     usage: TokenUsage,
     price_table: &PriceTable,
 ) -> UsageRecord {
-    let cost_usd = usage
-        .reported_cost_usd
-        .unwrap_or_else(|| price_table.cost_usd(model, usage.input_tokens, usage.output_tokens));
+    let cost_usd = match usage.reported_cost_usd {
+        Some(cost)
+            if cost.is_finite()
+                && cost >= 0.0
+                && (cost > 0.0 || (usage.input_tokens == 0 && usage.output_tokens == 0)) =>
+        {
+            cost
+        }
+        _ => price_table.cost_usd_for_provider(
+            provider,
+            model,
+            usage.input_tokens,
+            usage.output_tokens,
+        ),
+    };
     UsageRecord {
         provider: provider.clone(),
         model: model.to_string(),
