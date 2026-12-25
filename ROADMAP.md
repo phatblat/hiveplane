@@ -4,7 +4,6 @@ What's next, in order. Each item's description is its own file under [docs/backl
 
 - [Write task history to object storage](docs/backlog/write-task-history-to-object-storage.md)
 - [Allow in-cluster egress in the basic sandbox](docs/backlog/allow-in-cluster-egress-in-the-basic-sandbox.md)
-- [Accept current model names in allowedModels](docs/backlog/accept-current-model-names-in-allowedmodels.md)
 - [Give tenant namespaces the ctrl shared token](docs/backlog/give-tenant-namespaces-the-ctrl-shared-token.md)
 - [Harden task timeout pod deletion and duration validation](docs/backlog/harden-task-timeout-pod-deletion-and-duration-validation.md)
 - [Validate and trim model baseUrl](docs/backlog/validate-and-trim-model-baseurl.md)
